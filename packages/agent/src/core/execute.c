@@ -208,7 +208,7 @@ ah_code core_execute_operation(ah_engine *e, core_session *session, core_operati
     if (strcmp(op->status, "pending") && strcmp(op->status, "approved") &&
         strcmp(op->status, "parked") && strcmp(op->status, "work_ready"))
         return ah_fail(err, AH_PROTOCOL, "unexpected operation status");
-    if (session->tool_calls >= e->config.max_tool_calls)
+    if (!core_calls_left(e->config.max_tool_calls, session->tool_calls))
         return ah_fail(err, AH_LIMIT, "tool call budget exhausted");
     ah_code allowed = core_task_allow(e, session->id, false, 1, NULL, err);
     if (allowed != AH_OK)

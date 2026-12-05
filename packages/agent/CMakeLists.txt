@@ -56,7 +56,6 @@ add_library(ah STATIC
   src/core/workspace_paths.c
   src/core/write_batch.c
 
-  src/agents/budget.c
   src/agents/definitions.c
   src/agents/join.c
   src/agents/mail.c

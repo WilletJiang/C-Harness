@@ -1,4 +1,5 @@
 #include "core.h"
+#include "../agents/agents_internal.h"
 
 static void free_message(core_turn_input *message) {
     free(message->session);
@@ -11,8 +12,18 @@ void core_mailbox_active(ah_engine *e, const char *sid, unsigned turn) {
     e->active_turn = turn;
     if (sid)
         memcpy(e->active_session, sid, AH_ID_CAP);
-    else
+    else {
         e->active_session[0] = '\0';
+        e->active_agent_tree = false;
+    }
+    pthread_mutex_unlock(&e->mailbox_lock);
+}
+
+void core_mailbox_agent_tree(ah_engine *e, const char *sid, unsigned turn) {
+    pthread_mutex_lock(&e->mailbox_lock);
+    memcpy(e->active_session, sid, AH_ID_CAP);
+    e->active_turn = turn;
+    e->active_agent_tree = true;
     pthread_mutex_unlock(&e->mailbox_lock);
 }
 void core_mailbox_free(ah_engine *e) {
@@ -30,7 +41,7 @@ void core_mailbox_free(ah_engine *e) {
 bool core_mailbox_close_if_idle(ah_engine *e, const char *sid) {
     pthread_mutex_lock(&e->mailbox_lock);
     core_turn_input *message = e->mailbox_head;
-    while (message && strcmp(message->session, sid))
+    while (message && !core_agent_action(message->kind) && strcmp(message->session, sid))
         message = message->next;
     bool idle = message == NULL;
     if (idle && !strcmp(e->active_session, sid))
@@ -42,26 +53,30 @@ ah_code ah_steer(ah_engine *e, const char *sid, const char *command, const char 
                  ah_error *err) {
     return ah_steer_turn(e, sid, 0, command, text, NULL, err);
 }
-static ah_code queue_input(ah_engine *e, const char *sid, unsigned expected_turn, const char *command,
-                           const char *text, bool reply, bool deferred, unsigned *accepted_turn,
-                           ah_error *err) {
+static ah_code queue_input(ah_engine *e, const char *sid, unsigned expected_turn,
+                           const char *command, const char *text, core_input_kind kind,
+                           bool deferred, unsigned *accepted_turn, ah_error *err) {
     if (!e || !sid || !command || !*command || strlen(command) > 256 || !text || !*text ||
         strlen(text) > e->config.max_context_bytes)
         return ah_fail(err, AH_INVALID, "bounded session, input identity and text required");
     if (strlen(sid) != AH_ID_CAP - 1)
         return ah_fail(err, AH_INVALID, "invalid session id");
     pthread_mutex_lock(&e->mailbox_lock);
-    if (strcmp(e->active_session, sid)) {
+    bool tree_action = core_agent_action(kind);
+    bool active_session = !strcmp(e->active_session, sid);
+    if (tree_action ? (!e->active_agent_tree || !e->active_session[0]) : !active_session) {
         pthread_mutex_unlock(&e->mailbox_lock);
-        return ah_fail(err, AH_BUSY, "live input requires the active running session");
+        return ah_fail(err, AH_BUSY,
+                       tree_action ? "agent tree is no longer running"
+                                   : "live input requires the active running session");
     }
-    if (expected_turn && expected_turn != e->active_turn) {
+    if (!tree_action && expected_turn && expected_turn != e->active_turn) {
         pthread_mutex_unlock(&e->mailbox_lock);
         return ah_fail(err, AH_BUSY, "input turn is no longer active");
     }
-    unsigned turn = e->active_turn;
+    unsigned turn = tree_action ? expected_turn : e->active_turn;
     for (core_turn_input *m = e->mailbox_head; m; m = m->next) {
-        if (m->reply == reply && m->turn == turn && !strcmp(m->session, sid) &&
+        if (m->kind == kind && m->turn == turn && !strcmp(m->session, sid) &&
             !strcmp(m->command, command)) {
             bool same = !strcmp(m->text, text);
             pthread_mutex_unlock(&e->mailbox_lock);
@@ -85,7 +100,7 @@ static ah_code queue_input(ah_engine *e, const char *sid, unsigned expected_turn
         message->session = ah_strdup(sid);
         message->command = ah_strdup(command);
         message->text = ah_strdup(text);
-        message->reply = reply;
+        message->kind = kind;
         message->deferred = deferred;
     }
     if (!message || !message->session || !message->command || !message->text) {
@@ -114,7 +129,8 @@ static ah_code queue_turn_text(ah_engine *e, const char *sid, unsigned expected_
     if (!e || !length || length > e->config.max_context_bytes ||
         !ah_utf8_prefix(text, length, &complete) || complete != length)
         return ah_fail(err, AH_INVALID, "bounded UTF-8 steering text required");
-    return queue_input(e, sid, expected_turn, command, text, false, deferred, accepted_turn, err);
+    return queue_input(e, sid, expected_turn, command, text, TURN_TEXT, deferred, accepted_turn,
+                       err);
 }
 
 ah_code ah_steer_turn(ah_engine *e, const char *sid, unsigned expected_turn, const char *command,
@@ -128,13 +144,34 @@ ah_code ah_queue_turn_input(ah_engine *e, const char *sid, unsigned expected_tur
     return queue_turn_text(e, sid, expected_turn, command, text, true, accepted_turn, err);
 }
 
-ah_code ah_queue_reply(ah_engine *e, const char *sid, unsigned expected_turn, const char *operation,
-                       const char *json, ah_error *err) {
+static ah_code queue_reply(ah_engine *e, const char *sid, unsigned expected_turn,
+                           const char *operation, const char *json, core_input_kind kind,
+                           ah_error *err) {
     if (!e || !operation || strlen(operation) != AH_ID_CAP - 1 || !json ||
         strlen(json) > e->config.max_output_bytes || strlen(json) > e->config.max_context_bytes ||
         !ah_json_valid(json))
         return ah_fail(err, AH_INVALID, "operation and bounded JSON reply required");
-    return queue_input(e, sid, expected_turn, operation, json, true, true, NULL, err);
+    return queue_input(e, sid, expected_turn, operation, json, kind, true, NULL, err);
+}
+
+ah_code ah_queue_reply(ah_engine *e, const char *sid, unsigned expected_turn, const char *operation,
+                       const char *json, ah_error *err) {
+    return queue_reply(e, sid, expected_turn, operation, json, TURN_REPLY, err);
+}
+
+ah_code ah_queue_agent_reply(ah_engine *e, const char *sid, unsigned turn, const char *operation,
+                             const char *json, ah_error *err) {
+    if (!turn)
+        return ah_fail(err, AH_INVALID, "agent turn required");
+    return queue_reply(e, sid, turn, operation, json, AGENT_REPLY, err);
+}
+
+ah_code ah_queue_agent_decision(ah_engine *e, const char *sid, unsigned turn, const char *operation,
+                                bool allow, ah_error *err) {
+    if (!turn || !operation || strlen(operation) != AH_ID_CAP - 1)
+        return ah_fail(err, AH_INVALID, "agent turn and operation required");
+    return queue_input(e, sid, turn, operation, allow ? "true" : "false", AGENT_APPROVAL, true,
+                       NULL, err);
 }
 /* Owner-only, including provider progress checks. Duplicate or conflicting command
  * IDs get their normal durable receipt without interrupting another generation. */
@@ -144,7 +181,7 @@ static const char *find_steer(ah_engine *e, const char *sid, char *command) {
     const char *pending = NULL;
     pthread_mutex_lock(&e->mailbox_lock);
     for (core_turn_input *m = e->mailbox_head; m; m = m->next) {
-        if (m->turn != e->active_turn || strcmp(m->session, sid))
+        if (core_agent_action(m->kind) || m->turn != e->active_turn || strcmp(m->session, sid))
             continue;
         if (command && m->deferred)
             break;
@@ -296,6 +333,92 @@ static ah_code persist_reply(ah_engine *e, core_session *session, const core_tur
     }
     return rc;
 }
+
+static void finish_message(ah_engine *e, core_turn_input *message) {
+    size_t bytes = strlen(message->session) + strlen(message->command) + strlen(message->text) + 3;
+    pthread_mutex_lock(&e->mailbox_lock);
+    e->mailbox_bytes -= bytes;
+    pthread_mutex_unlock(&e->mailbox_lock);
+    free_message(message);
+}
+
+static void refresh_tail(ah_engine *e) {
+    e->mailbox_tail = e->mailbox_head;
+    while (e->mailbox_tail && e->mailbox_tail->next)
+        e->mailbox_tail = e->mailbox_tail->next;
+}
+
+static ah_code apply_agent_action(ah_engine *e, const char *root, const core_turn_input *message,
+                                  ah_error *err) {
+    char actual_root[AH_ID_CAP];
+    ah_code rc = agents_root(e, message->session, actual_root, err);
+    if (rc != AH_OK && rc != AH_NOT_FOUND)
+        return rc;
+    bool approval = message->kind == AGENT_APPROVAL;
+    bool member = rc == AH_OK && !strcmp(root, actual_root);
+    if (member) {
+        core_session session;
+        rc = core_load(e, message->session, &session, err);
+        if (rc != AH_OK)
+            return rc;
+        if (message->turn != session.turn)
+            rc = AH_INVALID;
+        else if (approval)
+            rc = core_decide(e, session.id, message->command, !strcmp(message->text, "true"), err);
+        else
+            rc = core_reply(e, session.id, message->command, message->text, err);
+        core_session_free(&session);
+    } else {
+        rc = AH_NOT_FOUND;
+    }
+    if (rc != AH_INVALID && rc != AH_NOT_FOUND)
+        return rc;
+    uint64_t after = 0;
+    rc = core_begin(e, &after, err);
+    if (rc == AH_OK)
+        rc = core_event(e, member ? message->session : root, member ? message->command : NULL,
+                        approval ? "approval.rejected" : "input.reply_rejected",
+                        member ? "{\"reason\":\"pending operation changed\"}"
+                               : "{\"reason\":\"target is outside the running agent tree\"}",
+                        err);
+    if (rc == AH_OK)
+        return core_commit(e, after, err);
+    core_rollback(e);
+    return rc;
+}
+
+ah_code core_drain_agent_actions(ah_engine *e, const char *root,
+                                 bool (*ready)(void *, const char *), void *context,
+                                 ah_error *err) {
+    while (atomic_load_explicit(&e->mailbox_bytes, memory_order_acquire)) {
+        pthread_mutex_lock(&e->mailbox_lock);
+        core_turn_input **link = &e->mailbox_head;
+        while (*link &&
+               (!core_agent_action((*link)->kind) || (ready && !ready(context, (*link)->session))))
+            link = &(*link)->next;
+        core_turn_input *message = *link;
+        if (message) {
+            *link = message->next;
+            refresh_tail(e);
+        }
+        pthread_mutex_unlock(&e->mailbox_lock);
+        if (!message)
+            break;
+        ah_code rc = apply_agent_action(e, root, message, err);
+        if (rc != AH_OK) {
+            pthread_mutex_lock(&e->mailbox_lock);
+            message->next = e->mailbox_head;
+            e->mailbox_head = message;
+            if (!e->mailbox_tail)
+                e->mailbox_tail = message;
+            pthread_mutex_unlock(&e->mailbox_lock);
+            return rc;
+        }
+        finish_message(e, message);
+    }
+    return AH_OK;
+}
+
 static ah_code drain_input(ah_engine *e, core_session *session, bool terminal, bool deferred_only,
                            const char *command, const char *interruption, ah_error *err) {
     pthread_mutex_lock(&e->mailbox_lock);
@@ -304,6 +427,10 @@ static ah_code drain_input(ah_engine *e, core_session *session, bool terminal, b
     core_turn_input *messages = NULL, *tail = NULL, **link = &e->mailbox_head;
     while (*link) {
         core_turn_input *message = *link;
+        if (core_agent_action(message->kind)) {
+            link = &message->next;
+            continue;
+        }
         if (deferred_only && !message->deferred && !strcmp(message->session, session->id))
             break;
         if ((!deferred_only || message->deferred) && !strcmp(message->session, session->id) &&
@@ -321,17 +448,16 @@ static ah_code drain_input(ah_engine *e, core_session *session, bool terminal, b
         } else
             link = &message->next;
     }
-    e->mailbox_tail = e->mailbox_head;
-    while (e->mailbox_tail && e->mailbox_tail->next)
-        e->mailbox_tail = e->mailbox_tail->next;
+    refresh_tail(e);
     pthread_mutex_unlock(&e->mailbox_lock);
     ah_code rc = AH_OK;
     bool added = false;
     if (command && !messages)
         return ah_fail(err, AH_PROTOCOL, "native steer has no matching local input");
     while (messages) {
-        rc = messages->reply ? persist_reply(e, session, messages, &added, err)
-                             : persist_message(e, session, messages, &added, interruption, err);
+        rc = messages->kind == TURN_REPLY
+                 ? persist_reply(e, session, messages, &added, err)
+                 : persist_message(e, session, messages, &added, interruption, err);
         if (rc != AH_OK) {
             pthread_mutex_lock(&e->mailbox_lock);
             tail->next = e->mailbox_head;
@@ -342,12 +468,7 @@ static ah_code drain_input(ah_engine *e, core_session *session, bool terminal, b
             break;
         }
         core_turn_input *next = messages->next;
-        size_t bytes =
-            strlen(messages->session) + strlen(messages->command) + strlen(messages->text) + 3;
-        pthread_mutex_lock(&e->mailbox_lock);
-        e->mailbox_bytes -= bytes;
-        pthread_mutex_unlock(&e->mailbox_lock);
-        free_message(messages);
+        finish_message(e, messages);
         messages = next;
     }
     if (terminal && added && rc == AH_OK &&

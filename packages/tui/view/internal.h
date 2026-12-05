@@ -1,24 +1,23 @@
 #ifndef AH_TUI_VIEW_INTERNAL_H
 #define AH_TUI_VIEW_INTERNAL_H
 #include "view.h"
-
-// Theme-adaptive minimalist palette: terminal-default fg + mid-gray border + signal orange accent
+/* Monochrome palette: ink hierarchy via weight and gray; color only for warning/error. */
 #define S_RST       "\033[0m"
 #define S_BOLD      "\033[1m"
 #define S_TEXT      ""
 #define S_DIM       "\033[2m"
 #define S_FAINT     "\033[2m"
 #define S_BORDER    "\033[38;5;244m"
-#define S_BORDER_HI "\033[38;5;208m"
-#define S_ACCENT    "\033[38;5;208m"
+#define S_BORDER_HI "\033[1m"
+#define S_ACCENT    "\033[1m"
 #define S_GOLD      ""
 #define S_LAVENDER  "\033[2m"
 #define S_GREEN     "\033[2m"
-#define S_AMBER     "\033[38;5;208m"
+#define S_AMBER     "\033[38;5;179m"
 #define S_RED       "\033[38;5;167m"
 #define S_KEY       "\033[1m"
 #define S_SEL_BG    ""
-#define S_SEL_CHEV  "\033[1;38;5;208m"
+#define S_SEL_CHEV  "\033[1m"
 #define S_SEL_BOLD  "\033[0;1m"
 #define S_SEL_DESC  "\033[0;2m"
 #define S_PILL_ON   "\033[1;7m"

@@ -45,10 +45,9 @@ static ah_code stage(ah_engine *e, core_session *session, core_flow_batch *batch
 ah_code core_stage_flow_reads(ah_engine *e, core_session *session, const core_operation *parent,
                               ah_error *error) {
     unsigned cap = core_jobs_capacity(e);
-    if (session->flow_batch || e->agents_enabled || !cap ||
-        session->tool_calls >= e->config.max_tool_calls || core_cancelled(e))
+    unsigned remaining = core_calls_left(e->config.max_tool_calls, session->tool_calls);
+    if (session->flow_batch || e->agents_enabled || !cap || !remaining || core_cancelled(e))
         return AH_OK;
-    unsigned remaining = e->config.max_tool_calls - session->tool_calls;
     ah_code rc = core_task_allow(e, session->id, false, 0, &remaining, error);
     if (rc == AH_LIMIT || rc == AH_UNCERTAIN)
         return AH_OK;
@@ -117,7 +116,7 @@ static ah_code stage_head(ah_engine *e, core_session *session, const char *new_i
 ah_code core_flow_stage(ah_engine *e, core_session *session, const char *new_id, ah_error *error) {
     if (session->flow_batch || (!new_id && !e->flow_cells) || e->agents_enabled ||
         session->state != AH_RUNNING || !core_jobs_available(e) || core_cancelled(e) ||
-        session->tool_calls >= e->config.max_tool_calls)
+        !core_calls_left(e->config.max_tool_calls, session->tool_calls))
         return AH_OK;
     core_operation op;
     ah_code code = core_next_operation(e, session->id, &op, error);

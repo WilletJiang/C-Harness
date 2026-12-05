@@ -46,6 +46,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 class StreamingProvider(Provider):
     blocks = "\n\n".join(f"**scrollback-block-{i:02}**" for i in range(17)) + "\n\n"
+    destination = "https://example.test/guide/" + "very-long-segment/" * 12
+    paragraph = f"**Keep the emphasis** and `inline symbol` in [the guide]({destination}) " + "正文说明 " * 22 + "preview-sentinel"
+    list_start = "## 阅读顺序\n\n7. **先看正文**\n\n"
+    fitting_path = "中" * 20 + ".txt"
+    clipped_path = "界" * 45 + ".txt"
 
     def do_GET(self):
         if self.path != "/v1/models" or self.headers.get("Authorization") != "Bearer graphics-fixture":
@@ -53,7 +58,9 @@ class StreamingProvider(Provider):
             return
         catalog = {"data": [
             {"id": "fixture"},
-            {"id": "picked-model", "supported_reasoning_levels": [
+            {"id": "picked-model", "context_length": 250000,
+             "auto_compact_token_limit": 175000, "supports_experimental_context": True,
+             "supported_reasoning_levels": [
                 {"effort": "low"}, {"effort": "high"},
             ]},
         ]}
@@ -76,18 +83,34 @@ class StreamingProvider(Provider):
             self.event({"type": "response.output_text.delta", "delta": self.blocks})
             if not self.server.release.wait(10):
                 return
-            text = self.blocks + "Before the tool"
+            self.event({"type": "response.output_text.delta", "delta": self.paragraph})
+            if not self.server.finish_paragraph.wait(10):
+                return
+            text = self.blocks + self.paragraph + "\n\nBefore the tool"
             tools = [{"type": "function_call", "call_id": "find-once", "name": "find",
                       "arguments": '{"mode":"files"}'},
                      {"type": "function_call", "call_id": "discover-once", "name": "discover",
                       "arguments": '{"query":"workspace-fixture"}'}]
+            tools.extend(
+                {"type": "function_call", "call_id": f"read-{i}", "name": "read_file",
+                 "arguments": json.dumps({"path": path})}
+                for i, path in enumerate((self.fitting_path, self.clipped_path))
+            )
         else:
-            text = "Final answer after the tool"
+            if len(self.server.requests) == 2:
+                self.event({"type": "response.output_text.delta", "delta": self.list_start})
+                if not self.server.finish_list.wait(10):
+                    return
+            text = (self.list_start + "1. 再看链接与细节。 " + "中文续行 " * 18 + "\n\n"
+                    "- Tight list A\n- Tight list B\n\n"
+                    "> > Before the rule\n> >\n> > ---\n> >\n> > After the rule\n\nFinal answer after the tool")
             tools = []
         message = {"type": "message", "role": "assistant",
                    "content": [{"type": "output_text", "text": text}]}
-        self.event({"type": "response.completed",
-                    "response": {"status": "completed", "output": [message, *tools]}})
+        response = {"status": "completed", "output": [message, *tools]}
+        if not tools:
+            response["usage"] = {"input_tokens": 120000, "output_tokens": 5000}
+        self.event({"type": "response.completed", "response": response})
 
 
 def receive(fd, marker, timeout=10):
@@ -181,10 +204,14 @@ def exercise_stream_and_model_options(binary):
          tempfile.TemporaryDirectory(prefix="ah-tui-stream-") as directory:
         server.requests = []
         server.release = threading.Event()
+        server.finish_paragraph = threading.Event()
+        server.finish_list = threading.Event()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         root = Path(directory)
         (root / "workspace-probe.txt").write_text("default TUI workspace\n")
+        for path in (StreamingProvider.fitting_path, StreamingProvider.clipped_path):
+            (root / path).write_text("demo\n")
         codex_home = root / "codex"
         skill = codex_home / "skills" / "workspace-fixture-skill" / "SKILL.md"
         skill.parent.mkdir(parents=True)
@@ -214,7 +241,7 @@ def exercise_stream_and_model_options(binary):
                 return db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
 
         try:
-            receive(master, b"Ask ah anything")
+            receive(master, b"Ctx 100% left")
             assert session_count() == 0
             os.write(master, b"/sessions\r")
             receive(master, b"No matching items")
@@ -238,17 +265,56 @@ def exercise_stream_and_model_options(binary):
             assert b"scrollback-block-00" in early
             assert b"**scrollback-block-00" not in early
             assert len(server.requests) == 1
+            spinner = rb"\x1b\[38;5;179m(\xe2[\xa0-\xa3][\x80-\xbf])\x1b\[0m Working"
+            deadline = time.monotonic() + 3
+            while len(set(re.findall(spinner, early))) < 3 and time.monotonic() < deadline:
+                if select.select([master], [], [], .05)[0]:
+                    early += os.read(master, 65536)
+            assert len(set(re.findall(spinner, early))) >= 3
             server.release.set()
-            final = receive(master, b"Final answer after the tool")
+            partial = receive(master, b"preview-sentinel")
+            assert b"**Keep the emphasis**" not in partial
+            server.finish_paragraph.set()
+            before_list = receive(master, "先看正文".encode())
+            assert b"\x1b]8;;" + StreamingProvider.destination.encode() + b"\x1b\\" in before_list
+            assert re.search(rb"\x1b\[1m +Keep the emphasis", before_list)
+            assert re.search(rb"\x1b\[38;5;179m ?inline symbol", before_list)
+            heading = "● \x1b[0m\x1b[1m2 reads · 1 search · 1 lookup".encode()
+            assert heading in before_list
+            server.finish_list.set()
+            final = before_list + receive(master, b"Final answer after the tool")
             assert b"Final answer after the tool" in final
             assert b"scrollback-block-00" not in final
-            receipt = re.search(rb"find +\x1b\[0m +mode=files", final)
-            assert receipt and final.index(b"Before the tool") < receipt.start()
+            assert final.count(heading) == 1 and b"L1-1  5 B" not in final
+            assert final.index(b"Before the tool") < final.index(heading) < final.index(b"Final answer")
+            assert b"\x1b[4;38;5;179m\x1b[1m  " + "阅读顺序".encode() in final
+            visible = re.sub(rb"\x1b\]8;;[^\x1b]*\x1b\\|\x1b\[[0-?]*[ -/]*[@-~]", b"", final).decode()
+            assert StreamingProvider.destination not in visible
+            if b"Ctx 50% left" not in final:
+                receive(master, b"Ctx 50% left")
+            assert "  7. 先看正文\n\n  8. 再看链接与细节。" in visible.replace("\r", ""), visible[-2400:]
+            lines = visible.splitlines()
+            tree = lines.index("  ● 2 reads · 1 search · 1 lookup")
+            assert lines[tree + 1].startswith("  ├─ Read    " + StreamingProvider.fitting_path)
+            assert lines[tree + 2:tree + 4] == ["  ├─ Find    file list", "  └─ Lookup  workspace-fixture"]
+            second = next(i for i, line in enumerate(lines) if line.startswith("  8. "))
+            assert lines[second + 1].startswith("     中文续行")
+            tight = lines.index("  - Tight list A")
+            assert lines[tight + 1] == "  - Tight list B"
+            rules = [line for line in lines if line.startswith("  | | ─")]
+            assert rules == ["  | | " + "─" * 83], rules
+            os.write(master, b"/history latest\r")
+            detail = receive(master, b"Final answer after the tool")
+            assert re.search(rb"find +\x1b\[0m +mode=files", detail)
+            lines = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", detail).decode().splitlines()
+            paths = [match[1] for line in lines if (match := re.fullmatch(r"  read +(\S+) +L1-1  5 B", line))]
+            assert paths == [StreamingProvider.fitting_path, "界" * 31 + "…"], paths
             assert len(server.requests) == 2
             assert session_count() == 1
             for body in server.requests:
                 assert body["model"] == "picked-model"
                 assert body["reasoning"] == {"effort": "high"}
+                assert body["context_management"] == [{"type": "compaction", "compact_threshold": 175000}]
                 local = next(tool for tool in body["tools"] if tool.get("name") == "local")
                 names = {tool["name"] for tool in local["tools"]}
                 assert {"find", "read_file", "exec", "discover", "skill", "mcp", "mcp_call", "spawn"} <= names
@@ -285,6 +351,8 @@ def exercise_stream_and_model_options(binary):
             assert session_count() == 1
         finally:
             server.release.set()
+            server.finish_paragraph.set()
+            server.finish_list.set()
             process.kill()
             process.wait()
             os.close(master)

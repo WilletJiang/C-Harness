@@ -51,18 +51,34 @@ The TUI stores SQLite history under `$XDG_STATE_HOME/ah/tui` or
 windows can run in the same workspace. Each holds a separate database while
 it is open. Use `--db PATH` to explicitly open a single database, including
 an existing `./harness.db` from an earlier version.
-`/sessions` lists saved conversations across the workspace and highlights the
-current one. Move with the arrow keys and press Enter to switch, or press `n`
+`/sessions` lists saved main conversations across the workspace and highlights
+the current one, including when viewing one of its agents. Move with the arrow
+keys and press Enter to switch, or press `n`
 for a new draft. To reopen a conversation whose database is held by another
 window, close that window first.
-A draft becomes a saved conversation when you send its first message. `/history`
-reads the preceding event page, and `/pending` opens the operation targeted by
-a reply or approval.
-Use `/image PATH` to attach a PNG, JPEG, GIF, or WebP to the next message.
-Enter sends the image with the draft text, or on its own if the draft is empty.
+A draft becomes a saved conversation when you send its first message.
+`/history` reads the preceding event page. `/history latest` replays recent
+events with detailed tool receipts and command output previews. The live
+transcript groups successful reads and searches and shows failures and edits
+individually. `/pending` opens the operation targeted by a reply or approval.
+Drop a local PNG, JPEG, GIF, or WebP into the composer to attach it. With
+terminals that insert the path as plain keystrokes, press Enter on the path by
+itself to attach it. You can also use `/image PATH`. Once the attachment appears,
+Enter sends it with the draft text, or on its own if the draft is empty.
 Use `/image clear` to remove it before sending.
-The TUI automatically archives older complete exchanges as context grows.
-`/context` shows the active limits and checkpoint count.
+`Ctx …% left` in the footer shows the percentage of context remaining.
+It uses the latest applicable provider token counts, with local request bytes
+as a fallback. The default window is 1M tokens and the default compaction
+threshold is 400k tokens. An advertised smaller model window takes precedence.
+The TUI sends the threshold in `context_management` to OpenAI Responses,
+models that advertise support, and providers configured with `--compact-tokens`.
+Local archiving also runs at
+the configured byte threshold (1,600,000 by default). `/context` shows the
+active byte limits and checkpoint count.
+`/agents` shows the agent tree and its live states. Use the arrow keys and Enter
+to open a transcript, including streaming output and pending questions or
+approvals. The selected agent uses the usual reply and approval controls while
+other agents keep running. Use `/main` to return to the main session.
 When `ask` supplies choices, use the arrow keys and Enter to reply. Press Esc
 or select `Type a reply` to use the composer. `/pending` reopens the choices.
 An agent can ask a background question while it continues independent work.

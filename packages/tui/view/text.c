@@ -354,21 +354,21 @@ bool view_newline(text_buf *out, unsigned *lines) {
 }
 
 const char *view_status_color(const char *st, bool attention, bool working) {
-    if (attention)
+        if (attention)
         return S_AMBER;
     if (working)
-        return S_ACCENT;
+        return S_TEXT;
     if (!st)
         return S_DIM;
     if (!strcmp(st, "failed") || !strcmp(st, "error"))
         return S_RED;
     if (!strcmp(st, "running"))
-        return S_ACCENT;
+        return S_TEXT;
     return S_DIM;
 }
 
 bool view_render_detail_line(text_buf *out, const char *s, size_t n, unsigned max) {
-    // Highlight "Key: Value" lines with muted key and crisp value, and dim "Section:" headers
+        // Highlight "Key: Value" lines with muted key and crisp value, and secondary "Section:" headers
     const char *colon = memchr(s, ':', n);
     if (colon && colon > s && (size_t)(colon - s) <= 18) {
         size_t klen = (size_t)(colon - s);
@@ -383,7 +383,8 @@ bool view_render_detail_line(text_buf *out, const char *s, size_t n, unsigned ma
             if (!view_buf_puts(out, S_DIM) || !view_emit_line(out, s, klen, max, &used))
                 return false;
             if (used + 2 < max) {
-                if (!view_buf_puts(out, ": " S_RST S_TEXT))
+                if (!view_buf_puts(out, S_DIM) || !view_buf_puts(out, ": " S_RST) ||
+                    !view_buf_puts(out, S_TEXT))
                     return false;
                 used += 2;
                 unsigned vused = 0;

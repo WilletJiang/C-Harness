@@ -34,7 +34,7 @@ void cli_usage(bool all) {
          "  --context-bytes N    Request byte limit (default 1 MiB; 4096..64 MiB)\n"
          "  --auto-context       Archive older exchanges; thresholds follow the context budget\n"
 #ifdef AH_BUILD_TUI
-         "                       Enabled by default in tui\n"
+         "                       TUI defaults to 4,000,000 bytes, archiving at 1,600,000 bytes\n"
 #endif
 
          "  --tool-timeout-ms N      Tool deadline in milliseconds (default 30000)\n"

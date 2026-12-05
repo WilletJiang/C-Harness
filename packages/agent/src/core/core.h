@@ -7,15 +7,18 @@
 #include "ah/agents.h"
 #include "ah/context.h"
 #include "ah/work.h"
+#include <limits.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
 #include <pthread.h>
 
+typedef enum { TURN_TEXT, TURN_REPLY, AGENT_REPLY, AGENT_APPROVAL } core_input_kind;
 typedef struct core_turn_input {
     char *session, *command, *text;
     enum { STEER_UNCHECKED, STEER_NEW, STEER_RECORDED } command_status;
     unsigned turn;
-    bool reply, deferred;
+    core_input_kind kind;
+    bool deferred;
     struct core_turn_input *next;
 } core_turn_input;
 typedef struct {
@@ -55,6 +58,7 @@ struct ah_engine {
     bool mailbox_initialized;
     char active_session[AH_ID_CAP];
     unsigned active_turn;
+    bool active_agent_tree;
     core_turn_input *mailbox_head, *mailbox_tail;
     atomic_size_t mailbox_bytes;
 };
@@ -66,6 +70,10 @@ typedef struct {
     bool completion_committed;
     struct core_flow_batch *flow_batch;
 } core_session;
+
+static inline unsigned core_calls_left(unsigned limit, unsigned used) {
+    return !limit ? UINT_MAX : used >= limit ? 0 : limit - used;
+}
 typedef struct {
     char *id, *call_id, *name, *arguments, *status, *result, *schema;
     int decision;
@@ -80,12 +88,20 @@ typedef struct {
 } core_operation;
 
 void core_mailbox_active(ah_engine *, const char *, unsigned);
+void core_mailbox_agent_tree(ah_engine *, const char *, unsigned);
 void core_mailbox_free(ah_engine *);
 bool core_mailbox_close_if_idle(ah_engine *, const char *);
 bool core_model_has_steer(ah_engine *, const char *);
 const char *core_model_peek_steer(ah_engine *, const char *, char command[257]);
 ah_code core_drain_inputs(ah_engine *, core_session *, bool, const char *, ah_error *);
 ah_code core_drain_deferred_input(ah_engine *, core_session *, ah_error *);
+ah_code core_drain_agent_actions(ah_engine *, const char *, bool (*ready)(void *, const char *),
+                                 void *, ah_error *);
+static inline bool core_agent_action(core_input_kind kind) {
+    return kind == AGENT_REPLY || kind == AGENT_APPROVAL;
+}
+ah_code core_decide(ah_engine *, const char *, const char *, bool, ah_error *);
+ah_code core_reply(ah_engine *, const char *, const char *, const char *, ah_error *);
 ah_code core_stage_user_item(ah_engine *, const char *, unsigned, const char *, ah_error *);
 ah_code core_publish_user_items(ah_engine *, const core_session *, ah_error *);
 ah_code core_sql(ah_engine *, const char *, ah_error *);

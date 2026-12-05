@@ -8,6 +8,20 @@ void cli_policy_init(cli_policy_options *options) {
     memset(options, 0, sizeof(*options));
     ah_context_config_init(&options->context);
 }
+
+void cli_policy_tui_defaults(cli_policy_options *options) {
+    options->automatic_context = true;
+    if (options->context_bytes)
+        return;
+    options->context_bytes = 1000000 * CLI_CONTEXT_BYTES_PER_TOKEN;
+    if (!options->context.trigger_bytes)
+        options->context.trigger_bytes = 400000 * CLI_CONTEXT_BYTES_PER_TOKEN;
+    if (!options->context.target_bytes) {
+        size_t target = options->context.trigger_bytes * 3 / 4;
+        size_t half = options->context_bytes / 2;
+        options->context.target_bytes = target < half ? target : half;
+    }
+}
 cli_option_status cli_policy_option(cli_policy_options *options, int argc, char **argv, int *at) {
     const char *arg = argv[*at];
     if (!strcmp(arg, "--auto-context")) {

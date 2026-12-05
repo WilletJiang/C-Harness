@@ -328,7 +328,7 @@ static ah_code apply_connection(tui_app *app, const char *url, const char *token
     if (onboarding || !existing)
         tui_print_banner(app);
     if (onboarding) {
-        if (existing && tui_history_page(app, app->cursor + 1, error) != AH_OK)
+        if (existing && tui_history_page(app, app->cursor + 1, false, error) != AH_OK)
             tui_show_error(app, error->code, error);
     } else {
         app->status.notice_error = false;

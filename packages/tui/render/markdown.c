@@ -22,8 +22,8 @@ typedef struct {
     size_t math_bytes, next_region;
     char math[TUI_MATH_BYTES];
     list_level list[LIST_LEVELS];
-    unsigned depth, bold, italic, underline, strike, inline_code;
-    bool code, display, in_math, math_overflow;
+    unsigned depth, bold, italic, links, strike, inline_code;
+    bool code, heading_rule, hyperlink, display, in_math, math_overflow;
 } markdown;
 
 static void style(markdown *md) {
@@ -31,13 +31,13 @@ static void style(markdown *md) {
     fputs("\033[0m", out);
     if (md->code)
         return;
-    if (md->inline_code) {
-        fputs("\033[38;5;208m", out);
-        return;
-    }
-    if (md->underline)
-        fputs("\033[4;38;5;208m", out);
-    else if (md->bold)
+    if (md->links)
+        fputs("\033[4;36m", out);
+    else if (md->heading_rule)
+        fputs("\033[4;38;5;179m", out);
+    else if (md->inline_code)
+        fputs("\033[38;5;179m", out);
+    if (md->bold)
         fputs("\033[1m", out);
     if (md->italic)
         fputs("\033[3m", out);
@@ -74,7 +74,9 @@ static void list_item(markdown *md, const MD_BLOCK_LI_DETAIL *detail) {
         memcpy(marker + size, detail->task_mark == ' ' ? "[ ] " : "[x] ", 4);
         size += 4;
     }
+    fputs("\033[2m", tui_markup_sink(&md->out));
     tui_markup_write(&md->out, marker, size, true);
+    style(md);
     if (level)
         level->marker = (unsigned)size;
     md->out.indent = list_indent(md);
@@ -84,14 +86,28 @@ static int enter_block(MD_BLOCKTYPE type, void *detail, void *opaque) {
     markdown *md = opaque;
     switch (type) {
     case MD_BLOCK_QUOTE: tui_markup_separate(&md->out); ++md->out.quote; break;
-    case MD_BLOCK_H: tui_markup_separate(&md->out); ++md->bold; style(md); break;
-    case MD_BLOCK_HR:
+    case MD_BLOCK_H:
         tui_markup_separate(&md->out);
-        write_text(md, "---", 3);
+        md->heading_rule = ((const MD_BLOCK_H_DETAIL *)detail)->level <= 2;
+        ++md->bold;
+        style(md);
+        break;
+    case MD_BLOCK_HR: {
+        tui_markup_separate(&md->out);
+        char gutter[80];
+        unsigned room = md->out.cols - tui_markup_gutter(&md->out, gutter);
+        unsigned rule = room > 2 ? room - 2 : room;
+        fputs("\033[38;5;244m", tui_markup_sink(&md->out));
+        for (unsigned i = 0; i < rule; ++i)
+            tui_markup_write(&md->out, "\xe2\x94\x80", 3, true);
+        style(md);
         tui_markup_separate(&md->out);
         break;
+    }
     case MD_BLOCK_UL:
     case MD_BLOCK_OL:
+        if (!md->depth)
+            tui_markup_separate(&md->out);
         if (md->depth < LIST_LEVELS)
             md->list[md->depth] = (list_level){
                 .ordered = type == MD_BLOCK_OL,
@@ -136,13 +152,13 @@ static int leave_block(MD_BLOCKTYPE type, void *detail, void *opaque) {
     markdown *md = opaque;
     switch (type) {
     case MD_BLOCK_QUOTE: --md->out.quote; tui_markup_separate(&md->out); break;
-    case MD_BLOCK_H: --md->bold; style(md); tui_markup_separate(&md->out); break;
-    case MD_BLOCK_P:
-        if (md->depth)
-            tui_markup_break(&md->out);
-        else
-            tui_markup_separate(&md->out);
+    case MD_BLOCK_H:
+        md->heading_rule = false;
+        --md->bold;
+        style(md);
+        tui_markup_separate(&md->out);
         break;
+    case MD_BLOCK_P: tui_markup_separate(&md->out); break;
     case MD_BLOCK_UL:
     case MD_BLOCK_OL:
         --md->depth;
@@ -224,15 +240,34 @@ static unsigned *span_count(markdown *md, MD_SPANTYPE type) {
     switch (type) {
     case MD_SPAN_STRONG: return &md->bold;
     case MD_SPAN_EM: return &md->italic;
-    case MD_SPAN_A: return &md->underline;
+    case MD_SPAN_A: return &md->links;
     case MD_SPAN_DEL: return &md->strike;
     case MD_SPAN_CODE: return &md->inline_code;
     default: return NULL;
     }
 }
 
+static bool web_href(const MD_ATTRIBUTE *href) {
+    if (href->size <= 7 || href->size > 2048 ||
+        (memcmp(href->text, "http://", 7) &&
+         (href->size <= 8 || memcmp(href->text, "https://", 8))))
+        return false;
+    for (MD_SIZE i = 0; i < href->size; ++i) {
+        unsigned char c = (unsigned char)href->text[i];
+        if (c < 0x21 || c > 0x7e)
+            return false;
+    }
+    return true;
+}
+
+static void close_link(markdown *md) {
+    if (md->hyperlink) {
+        fputs("\033]8;;\033\\", md->out.file);
+        md->hyperlink = false;
+    }
+}
+
 static int enter_span(MD_SPANTYPE type, void *detail, void *opaque) {
-    (void)detail;
     markdown *md = opaque;
     if (math_span(type)) {
         md->in_math = true;
@@ -245,11 +280,19 @@ static int enter_span(MD_SPANTYPE type, void *detail, void *opaque) {
             ++*count;
             style(md);
         }
+        if (type == MD_SPAN_A && !md->out.capture) {
+            const MD_SPAN_A_DETAIL *link = detail;
+            if (web_href(&link->href)) {
+                fprintf(md->out.file, "\033]8;;%.*s\033\\", (int)link->href.size, link->href.text);
+                md->hyperlink = true;
+            }
+        }
     }
     return 0;
 }
 
 static int leave_span(MD_SPANTYPE type, void *detail, void *opaque) {
+    (void)detail;
     markdown *md = opaque;
     if (math_span(type)) {
         if (!md->math_overflow && !draw_math(md, md->math, md->math_bytes, md->display)) {
@@ -266,18 +309,12 @@ static int leave_span(MD_SPANTYPE type, void *detail, void *opaque) {
         }
         md->in_math = false;
     } else {
+        if (type == MD_SPAN_A)
+            close_link(md);
         unsigned *count = span_count(md, type);
         if (count) {
             --*count;
             style(md);
-        }
-        if (type == MD_SPAN_A) {
-            const MD_SPAN_A_DETAIL *link = detail;
-            if (link->href.size && !link->is_autolink) {
-                write_text(md, " (", 2);
-                write_text(md, link->href.text, link->href.size);
-                write_text(md, ")", 1);
-            }
         }
     }
     return 0;
@@ -390,6 +427,7 @@ void tui_markdown_graphics(FILE *out, const char *text, size_t size, unsigned co
     size_t length = md.math_source.text ? md.math_source.size : size;
     if (length > UINT_MAX || md_parse(source, (MD_SIZE)length, &parser, &md)) {
         md.out.capture = NULL;
+        close_link(&md);
         tui_markup_break(&md.out);
         tui_safe_text(out, text, size);
         fputc('\n', out);

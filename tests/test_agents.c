@@ -334,6 +334,40 @@ static void usage_matches_tree_attempts(void) {
     af_close(&f);
 }
 
+static char *long_turn_reply(agent_fixture *f, agent_request *r) {
+    assert(!strcmp(f->root, r->session));
+    if (r->ordinal > 33)
+        return af_text("TURN_COMPLETE");
+    const char *names[] = {"agents", "agents", "agents", "agents"};
+    const char *args[] = {"{}", "{}", "{}", "{}"};
+    char ids[4][32];
+    const char *calls[4];
+    for (unsigned i = 0; i < 4; i++) {
+        snprintf(ids[i], sizeof(ids[i]), "list-%u-%u", r->ordinal, i);
+        calls[i] = ids[i];
+    }
+    return af_calls(4, names, calls, args);
+}
+
+static void default_calls_are_unlimited(void) {
+    agent_fixture f = {.reply = long_turn_reply};
+    af_open(&f, 1, 8, 4);
+    af_create(&f, "LONG_TURN");
+    af_run(&f);
+    af_state(&f, f.root, "completed");
+    assert(f.count == 34 && f.receipts == 132);
+    ah_error error = {0};
+    af_ok(ah_submit(f.engine, f.root, "follow-up", "Continue after the long turn", &error), &error);
+    af_run(&f);
+    af_state(&f, f.root, "completed");
+    yyjson_doc *doc = af_agents(&f);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    assert(yyjson_get_uint(yyjson_obj_get(root, "model_used")) == 35);
+    assert(yyjson_get_uint(yyjson_obj_get(root, "tool_used")) == 132);
+    yyjson_doc_free(doc);
+    af_close(&f);
+}
+
 static void cancel_after_spawn(agent_fixture *f, const ah_event *event) {
     if (!f->interrupted && f->spawned == 2 && !strcmp(event->type, "agent.spawned")) {
         f->interrupted = true;
@@ -384,6 +418,7 @@ int main(int argc, char **argv) {
     stop_fences_completion();
     bounds_and_schema();
     usage_matches_tree_attempts();
+    default_calls_are_unlimited();
     cancellation_stops_later_dispatch();
     agent_boundary_cases();
     agent_yield_cases();

@@ -130,7 +130,7 @@ static bool print_cell(FILE *out, const tui_markdown_table *table, const table_c
     return next < cell->size;
 }
 
-#define TBL_BORDER "\033[38;5;238m"
+#define TBL_BORDER "\033[38;5;244m"
 #define TBL_RST    "\033[0m"
 
 static void rule(FILE *out, const char *gutter, const size_t *widths, unsigned cols,

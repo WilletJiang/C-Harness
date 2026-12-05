@@ -10,6 +10,7 @@ typedef struct {
 } cli_policy_options;
 
 void cli_policy_init(cli_policy_options *);
+void cli_policy_tui_defaults(cli_policy_options *);
 cli_option_status cli_policy_option(cli_policy_options *, int, char **, int *);
 ah_code cli_policy_enable(ah_engine *, const cli_policy_options *, const char *, ah_error *);
 bool cli_policy_command(const char *);

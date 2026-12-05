@@ -135,8 +135,6 @@ void af_open(agent_fixture *f, unsigned max_active, unsigned max_agents, unsigne
     config.provider = (ah_provider){synchronous, f};
     config.observer = observe;
     config.observer_context = f;
-    config.max_model_calls = 100;
-    config.max_tool_calls = 100;
     ah_error error = {0};
     af_ok(ah_open(&config, &f->engine, &error), &error);
     ah_agents_config agents;

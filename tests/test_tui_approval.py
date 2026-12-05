@@ -47,6 +47,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
             output = [call("test", "process", {})]
         elif item["content"] == "List files":
             output = [call("exec", "list-files", {"argv": ["/bin/ls", "-a"]})]
+        elif item["content"] == "Print a diagnostic":
+            output = [call("exec", "diagnostic", {"argv": [
+                "/bin/sh", "-c", "printf 'fixture diagnostic\\n' >&2; exit 7",
+            ]})]
         else:
             prompt = item["content"]
             output = [call("write_file", prompt, {"path": prompt + ".txt", "content": "pending",
@@ -106,7 +110,15 @@ def main():
         try:
             with terminal(binary, root, server, "--model", "fixture") as master:
                 submit(master, "List files", b"waiting_approval")
-                submit(master, "/approve", b"Turn finished.")
+                compact = submit(master, "/approve", b"Turn finished.")
+                assert b"lines of output" in compact and b"existing.txt" not in compact
+                detail = submit(master, "/history latest", b"existing.txt")
+                assert b"exit 0" in detail
+                if b"Turn finished." not in detail:
+                    receive(master, b"Turn finished.")
+                submit(master, "Print a diagnostic", b"waiting_approval")
+                failed = submit(master, "/approve", b"Turn finished.")
+                assert b"exit 7" in failed and b"fixture diagnostic\x1b" in failed
                 submit(master, "default", b"waiting_approval")
                 submit(master, "/deny", b"Turn finished.")
                 submit(master, "/auto-approve", b"Auto-approve on")
@@ -129,11 +141,12 @@ def main():
                     "WHERE e.type IN ('approval.auto','approval.requested') ORDER BY e.seq"
                 ).fetchall()
                 assert approvals == [("list-files", "approval.requested"),
+                                     ("diagnostic", "approval.requested"),
                                      ("default", "approval.requested"),
                                      ("new-note", "approval.auto"), ("patch-note", "approval.auto"),
                                      ("protected", "approval.requested"), ("process", "approval.requested"),
                                      ("disabled", "approval.requested")], approvals
-                assert conn.execute("SELECT COUNT(*) FROM events WHERE type='input.submitted'").fetchone() == (5,)
+                assert conn.execute("SELECT COUNT(*) FROM events WHERE type='input.submitted'").fetchone() == (6,)
                 result, = conn.execute("SELECT result FROM operations WHERE call_id='list-files'").fetchone()
                 assert "existing.txt" in json.loads(result)["stdout"]
             with terminal(binary, root, server, "--session", session) as master:

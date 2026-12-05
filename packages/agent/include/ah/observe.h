@@ -24,6 +24,8 @@ ah_code ah_reader_sessions_json(ah_reader *, char **json, ah_error *);
 /* Consistent session snapshot plus "cursor", the last global event sequence in
  * that same read transaction. Read events after cursor to continue without gaps. */
 ah_code ah_reader_session_json(ah_reader *, const char *session_id, char **json, ah_error *);
+/* Consistent, read-only agent tree including session states and usage. */
+ah_code ah_reader_agents_json(ah_reader *, const char *session_id, char **json, ah_error *);
 /* Copies at most limit (1..256) durable events and 4 MiB before invoking callbacks,
  * releasing SQLite read locks first. NULL session reads across all sessions.
  * last_seq starts at after_seq and advances only for delivered events. A first

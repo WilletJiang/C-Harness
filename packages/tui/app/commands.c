@@ -17,13 +17,14 @@ static const tui_command commands[] = {
     {"yolo", "Toggle all tool approvals (or /yolo on|off)"},
     {"model", "Choose model and reasoning effort"},
     {"sessions", "Open Command Center to switch or create sessions"},
-    {"agents", "Open interactive agent tree inspector"},
+    {"agents", "View and switch between agents"},
+    {"main", "Return to the main session"},
     {"pending", "Review and approve or deny pending operation"},
     {"approve", "Allow the pending operation"},
     {"deny", "Deny the pending operation"},
     {"cancel", "Stop the active run"},
     {"resume", "Resume a stopped or ready session"},
-    {"history", "Load an earlier history page"},
+    {"history", "Load detailed history. Use /history latest for recent tools"},
     {"fork", "Fork the current session"},
     {"inspect", "Inspect raw session JSON"},
     {"context", "Inspect context budget and checkpoints"},
@@ -124,76 +125,17 @@ void tui_picker_set(tui_app *app, size_t i, const char *id, const char *title,
     };
 }
 
-static bool state_needs_attention(const char *st) {
-    return !strcmp(st, "waiting_approval") || !strcmp(st, "waiting_input") ||
-           !strcmp(st, "outcome_unknown") || !strcmp(st, "approval") || !strcmp(st, "input") ||
-           !strcmp(st, "unknown");
-}
-
-static ah_code open_agents_picker(tui_app *app, ah_error *error) {
-    char *json = NULL;
-    ah_code code = ah_agents_json(app->cli->engine, app->session, &json, error);
-    if (code != AH_OK)
-        return code;
-    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
-    ah_free(json);
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    yyjson_val *arr = yyjson_obj_get(root, "agents");
-    size_t count = yyjson_is_arr(arr) ? yyjson_arr_size(arr) : 0;
-    if (!tui_picker_alloc(app, count)) {
-        yyjson_doc_free(doc);
-        return AH_IO;
-    }
-    size_t idx, max;
-    yyjson_val *item;
-    yyjson_arr_foreach(arr, idx, max, item) {
-        const char *id = jstr(item, "id");
-        const char *name = jstr(item, "name");
-        const char *st = jstr(item, "state");
-        const char *parent = jstr(item, "parent");
-        unsigned depth = (unsigned)yyjson_get_uint(yyjson_obj_get(item, "depth"));
-        uint64_t turn = yyjson_get_uint(yyjson_obj_get(item, "turn"));
-        yyjson_val *usage = yyjson_obj_get(item, "usage");
-        uint64_t in_tok = yyjson_get_uint(yyjson_obj_get(usage, "input_tokens"));
-        uint64_t out_tok = yyjson_get_uint(yyjson_obj_get(usage, "output_tokens"));
-        bool active = !strcmp(id, app->session);
-        char meta[64], detail[640];
-        snprintf(meta, sizeof(meta), "turn %llu", (unsigned long long)turn);
-        snprintf(detail, sizeof(detail),
-                 "Agent: %s\nSession: %s\nParent: %s\nDepth: %u\nStatus: %s%s\nTurn: %llu\nTokens: %llu in / %llu out",
-                 *name ? name : "root", id, *parent ? parent : "-", depth, st,
-                 active ? " (current)" : "", (unsigned long long)turn,
-                 (unsigned long long)in_tok, (unsigned long long)out_tok);
-        tui_picker_set(app, idx, id, *name ? name : id, st, meta, detail, depth, active,
-                   state_needs_attention(st), !strcmp(st, "running"));
-    }
-    yyjson_doc_free(doc);
-    app->pick_kind = TUI_PICK_AGENTS;
-    app->picker = (tui_picker){
-        .open = true,
-        .title = "Command center",
-        .subtitle = "Agent tree",
-        .can_open = true,
-        .items = app->pick_items,
-        .count = app->pick_count,
-    };
-    return AH_OK;
-}
-
 ah_code tui_open_pending_picker(tui_app *app, ah_error *error) {
     if (!app->session[0])
         return ah_fail(error, AH_NOT_FOUND, "No pending operation");
-    const char *session = !app->running && app->pending_session[0] ? app->pending_session
-                                                                 : app->session;
+    const char *session = app->session;
     char *json = NULL;
     ah_code code = ah_reader_session_json(app->reader, session, &json, error);
     if (code != AH_OK)
         return code;
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ah_free(json);
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    yyjson_val *question = yyjson_obj_get(root, "question");
-    yyjson_val *pending = yyjson_is_obj(question) ? question : yyjson_obj_get(root, "pending");
+    yyjson_val *pending = tui_pending_value(yyjson_doc_get_root(doc));
     const char *st = jstr(pending, "status");
     if (!*st) {
         yyjson_doc_free(doc);
@@ -203,23 +145,23 @@ ah_code tui_open_pending_picker(tui_app *app, ah_error *error) {
     }
     const char *op_id = jstr(pending, "operation_id");
     const char *name = jstr(pending, "name");
-    bool background = yyjson_is_true(yyjson_obj_get(pending, "background"));
+    if (!strcmp(op_id, app->queued_operation)) {
+        yyjson_doc_free(doc);
+        return ah_fail(error, AH_BUSY, "Response is already queued");
+    }
     if (!strcmp(st, "unknown")) {
         yyjson_doc_free(doc);
         app->status.notice_error = false;
         snprintf(app->notice, sizeof(app->notice), "Tool result unconfirmed. Send a new message.");
         return AH_OK;
     }
-    bool approval = !strcmp(st, "approval");
-    const char *subtitle = approval ? "a approve once   A approve all   d deny"
-                           : !strcmp(st, "input") ? "Awaiting input" : "Review required";
     yyjson_val *args = yyjson_obj_get(pending, "arguments");
     if (!strcmp(st, "input") && tui_ask_has_options(args)) {
         code = tui_ask_picker(app, op_id, args, error);
         yyjson_doc_free(doc);
         return code;
     }
-    if (background) {
+    if (!strcmp(st, "input")) {
         snprintf(app->reply_operation, sizeof(app->reply_operation), "%s", op_id);
         snprintf(app->notice, sizeof(app->notice), "%s", jstr(args, "question"));
         app->status.notice_error = false;
@@ -244,8 +186,8 @@ ah_code tui_open_pending_picker(tui_app *app, ah_error *error) {
     app->picker = (tui_picker){
         .open = true,
         .title = "Pending operation",
-        .subtitle = subtitle,
-        .can_approve = approval,
+        .subtitle = "a approve once   A approve all   d deny",
+        .can_approve = true,
         .items = app->pick_items,
         .count = app->pick_count,
     };
@@ -260,8 +202,8 @@ static void command_id(char id[80]) {
              (long)getpid(), (unsigned long long)++serial);
 }
 
-static ah_code answer_question(tui_app *app, const char *session, const char *operation,
-                               const char *text, ah_error *error) {
+static ah_code answer_question(tui_app *app, const char *operation, const char *text,
+                               ah_error *error) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *content = doc ? yyjson_mut_str(doc, text) : NULL;
     if (content)
@@ -271,9 +213,25 @@ static ah_code answer_question(tui_app *app, const char *session, const char *op
     if (!json)
         return AH_IO;
     ah_engine *engine = app->cli->engine;
-    ah_code code = app->running ? ah_queue_reply(engine, session, app->turn, operation, json, error)
-                                : ah_reply(engine, session, operation, json, error);
+    ah_code code;
+    if (!app->running)
+        code = ah_reply(engine, app->session, operation, json, error);
+    else if (app->root_session[0])
+        code = ah_queue_agent_reply(engine, app->session, app->turn, operation, json, error);
+    else
+        code = ah_queue_reply(engine, app->session, app->turn, operation, json, error);
     free(json);
+    if (code != AH_OK)
+        return code;
+    if (app->running)
+        snprintf(app->queued_operation, sizeof(app->queued_operation), "%s", operation);
+    app->reply_operation[0] = 0;
+    app->notice[0] = 0;
+    app->status.notice_error = false;
+    if (app->running)
+        snprintf(app->notice, sizeof(app->notice), "Answer queued");
+    else if (!tui_start_run(app, error))
+        tui_show_error(app, AH_IO, error);
     return code;
 }
 
@@ -285,16 +243,16 @@ static ah_code submit(tui_app *app, const char *text, ah_error *error) {
     char id[80];
     command_id(id);
     ah_engine *engine = app->cli->engine;
-    if (app->reply_operation[0]) {
-        ah_code code = answer_question(app, app->session, app->reply_operation, text, error);
-        if (code == AH_OK) {
-            app->reply_operation[0] = 0;
-            app->notice[0] = 0;
-            if (!app->running && !tui_start_run(app, error))
-                tui_show_error(app, AH_IO, error);
-        }
-        return code;
+    if (app->reply_operation[0])
+        return answer_question(app, app->reply_operation, text, error);
+    if (!strcmp(app->pending_status, "input") &&
+        (!app->running || !app->pending_background || tui_viewing_child(app))) {
+        if (!strcmp(app->operation, app->queued_operation))
+            return ah_fail(error, AH_BUSY, "Answer is already queued");
+        return answer_question(app, app->operation, text, error);
     }
+    if (tui_viewing_child(app))
+        return ah_fail(error, AH_INVALID, "Use /main to send a message to the main session");
     if (app->running) {
         if (app->image_id[0]) {
             snprintf(error->message, sizeof(error->message), "Wait for the current run to send the attached image");
@@ -307,23 +265,10 @@ static ah_code submit(tui_app *app, const char *text, ah_error *error) {
         }
         return code;
     }
-    ah_code code;
-    if (!strcmp(app->pending_status, "input")) {
-        code = answer_question(app, app->pending_session, app->operation, text, error);
-        if (code == AH_OK) {
-            app->pending_status[0] = app->operation[0] = app->pending_session[0] = 0;
-            app->pending_ask = false;
-            app->pending_tool[0] = app->pending_summary[0] = 0;
-            if (!app->pending_background)
-                tui_line(app, "> ", text);
-            app->pending_background = false;
-        }
-    } else {
-        code = tui_submit_input(app, id, text, error);
-        if (code == AH_OK) {
-            ah_error ignored = {0};
-            (void)tui_snapshot(app, app->session, false, &ignored);
-        }
+    ah_code code = tui_submit_input(app, id, text, error);
+    if (code == AH_OK) {
+        ah_error ignored = {0};
+        (void)tui_snapshot(app, app->session, false, &ignored);
     }
     if (code == AH_OK && !tui_start_run(app, error))
         tui_show_error(app, AH_IO, error);
@@ -331,7 +276,7 @@ static ah_code submit(tui_app *app, const char *text, ah_error *error) {
 }
 
 static ah_code decide_pending(tui_app *app, bool approve, ah_error *error) {
-    if (app->running || app->catalog_loading) {
+    if (app->catalog_loading || (app->running && !app->root_session[0])) {
         snprintf(error->message, sizeof(error->message), "Available when execution pauses");
         return AH_BUSY;
     }
@@ -339,15 +284,23 @@ static ah_code decide_pending(tui_app *app, bool approve, ah_error *error) {
         snprintf(error->message, sizeof(error->message), "No pending approval");
         return AH_NOT_FOUND;
     }
-    ah_code code =
-        ah_decide(app->cli->engine, app->pending_session, app->operation, approve, error);
+    if (!strcmp(app->operation, app->queued_operation))
+        return ah_fail(error, AH_BUSY, "Approval decision is already queued");
+    ah_code code = app->running
+                       ? ah_queue_agent_decision(app->cli->engine, app->session, app->turn,
+                                                 app->operation, approve, error)
+                       : ah_decide(app->cli->engine, app->session, app->operation, approve, error);
     if (code == AH_OK) {
-        app->pending_status[0] = app->operation[0] = app->pending_session[0] = 0;
-        app->pending_tool[0] = app->pending_summary[0] = 0;
         tui_picker_close(app);
-        tui_line(app, approve ? "" : "! ", approve ? "Approved" : "Denied");
-        if (!tui_start_run(app, error))
-            tui_show_error(app, AH_IO, error);
+        if (app->running) {
+            strcpy(app->queued_operation, app->operation);
+            app->status.notice_error = false;
+            snprintf(app->notice, sizeof(app->notice), "%s queued",
+                     approve ? "Approval" : "Denial");
+        } else {
+            if (!tui_start_run(app, error))
+                tui_show_error(app, AH_IO, error);
+        }
     }
     return code;
 }
@@ -355,7 +308,6 @@ static ah_code decide_pending(tui_app *app, bool approve, ah_error *error) {
 void tui_resume_yolo(tui_app *app) {
     if (app->quit || app->running || app->catalog_loading || !app->has_token || app->auth.open ||
         !app->approve_all || strcmp(app->pending_status, "approval") || !app->operation[0] ||
-        strcmp(app->pending_session, app->session) ||
         !strcmp(app->auto_approval_attempt, app->operation))
         return;
     strcpy(app->auto_approval_attempt, app->operation);
@@ -389,14 +341,25 @@ static ah_code command(tui_app *app, const char *name, ah_error *error) {
         }
         return AH_OK;
     }
-    if (!strcmp(name, "image") || !strncmp(name, "image ", 6) || !strncmp(name, "image\t", 6))
+    if (!strcmp(name, "agents"))
+        return tui_open_agents_picker(app, error);
+    if (!strcmp(name, "main"))
+        return tui_viewing_child(app) ? tui_focus_agent(app, app->root_session, error) : AH_OK;
+    if (!strcmp(name, "approve") || !strcmp(name, "deny"))
+        return decide_pending(app, !strcmp(name, "approve"), error);
+    if (!strcmp(name, "image") || !strncmp(name, "image ", 6) || !strncmp(name, "image\t", 6)) {
+        if (tui_viewing_child(app))
+            return ah_fail(error, AH_INVALID, "Use /main to attach an image to the main session");
         return tui_image_command(app, name + 5, error);
+    }
     if (!strcmp(name, "history"))
-        return app->history ? tui_history_page(app, app->history, error) : AH_OK;
+        return app->history ? tui_history_page(app, app->history, true, error) : AH_OK;
+    if (!strcmp(name, "history latest"))
+        return app->session[0] ? tui_history_page(app, app->cursor + 1, true, error) : AH_OK;
     if (!strcmp(name, "pending"))
         return tui_open_pending_picker(app, error);
     if (!strcmp(name, "note") || !strncmp(name, "note ", 5) || !strncmp(name, "note\t", 5)) {
-        if (!app->session[0])
+        if (!app->session[0] || tui_viewing_child(app))
             return ah_fail(error, AH_BUSY, "Notes require an active run");
         const char *text = name + 4;
         while (*text == ' ' || *text == '\t')
@@ -467,14 +430,10 @@ static ah_code command(tui_app *app, const char *name, ah_error *error) {
         tui_auth_open(app, false);
         return AH_OK;
     }
-    if (!strcmp(name, "approve") || !strcmp(name, "deny"))
-        return decide_pending(app, !strcmp(name, "approve"), error);
     if (!strcmp(name, "workspace"))
         code = ah_workspace_json(engine, &json, error);
     else if (!app->session[0])
         return ah_fail(error, AH_NOT_FOUND, "Send a message to start a conversation");
-    else if (!strcmp(name, "agents"))
-        return open_agents_picker(app, error);
     else if (!strcmp(name, "context"))
         code = ah_context_json(engine, app->session, &json, error);
     else if (!strcmp(name, "artifacts"))
@@ -514,8 +473,20 @@ void tui_handle_key(void *context, tui_key key, const char *text, size_t count) 
         snprintf(app->notice, sizeof(app->notice), "Paste exceeded input limit");
         return;
     }
-    tui_action action = tui_view_key(app->view, &app->status, key, text, count);
     ah_error error = {0};
+    if (key == TUI_PASTE || key == TUI_ENTER) {
+        size_t size = count;
+        const char *path = key == TUI_PASTE ? text : tui_view_draft(app->view, &size);
+        ah_code attachment = tui_attach_image_path(app, path, size, &error);
+        if (attachment != AH_NOT_FOUND) {
+            if (attachment != AH_OK)
+                tui_show_error(app, attachment, &error);
+            else if (key == TUI_ENTER)
+                tui_view_accept(app->view, TUI_SUBMIT);
+            return;
+        }
+    }
+    tui_action action = tui_view_key(app->view, &app->status, key, text, count);
     ah_code code = AH_OK;
     switch (action.kind) {
     case TUI_SUBMIT: code = submit(app, action.text, &error); break;
@@ -531,23 +502,15 @@ void tui_handle_key(void *context, tui_key key, const char *text, size_t count) 
         return;
     case TUI_PICK_OPEN:
         if (app->pick_kind == TUI_PICK_ASK) {
-            if (app->catalog_loading || !action.text || !app->ask_seen[0]) {
-                snprintf(error.message, sizeof(error.message), "Pending question changed");
-                code = AH_BUSY;
-            } else if (app->running) {
-                snprintf(app->reply_operation, sizeof(app->reply_operation), "%s", app->ask_seen);
-                if (*action.text)
-                    code = submit(app, action.text, &error);
-                if (code == AH_OK)
-                    tui_picker_close(app);
-                else
-                    app->reply_operation[0] = 0;
-            } else if (strcmp(app->pending_status, "input") || strcmp(app->ask_seen, app->operation)) {
-                snprintf(error.message, sizeof(error.message), "Pending question changed");
-                code = AH_BUSY;
+            if (app->catalog_loading || !action.text || !app->ask_seen[0] ||
+                strcmp(app->pending_status, "input") || strcmp(app->ask_seen, app->operation)) {
+                code = ah_fail(&error, AH_BUSY, "Pending question changed");
             } else {
                 if (*action.text)
-                    code = submit(app, action.text, &error);
+                    code = answer_question(app, app->ask_seen, action.text, &error);
+                else
+                    snprintf(app->reply_operation, sizeof(app->reply_operation), "%s",
+                             app->ask_seen);
                 if (code == AH_OK)
                     tui_picker_close(app);
             }
@@ -555,7 +518,8 @@ void tui_handle_key(void *context, tui_key key, const char *text, size_t count) 
         }
         code = app->pick_kind == TUI_PICK_MODELS || app->pick_kind == TUI_PICK_EFFORT
                    ? tui_models_choose(app, action.text, &error)
-                   : tui_switch_session(app, action.text, &error);
+               : app->pick_kind == TUI_PICK_AGENTS ? tui_focus_agent(app, action.text, &error)
+                                                   : tui_switch_session(app, action.text, &error);
         break;
     case TUI_PICK_APPROVE:
     case TUI_PICK_APPROVE_ALL:

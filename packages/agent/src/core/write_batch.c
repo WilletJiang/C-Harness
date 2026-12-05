@@ -102,9 +102,7 @@ ah_code core_write_batch(ah_engine *e, core_session *session, const core_operati
     unsigned limit = core_jobs_capacity(e);
     if (limit < 2 || e->inline_tools || core_jobs_running(e, NULL))
         return AH_OK;
-    unsigned remain = e->config.max_tool_calls > session->tool_calls
-                          ? e->config.max_tool_calls - session->tool_calls
-                          : 0;
+    unsigned remain = core_calls_left(e->config.max_tool_calls, session->tool_calls);
     if (remain < 2)
         return AH_OK;
     char *path = target(core_find_tool(e, first->name), first);

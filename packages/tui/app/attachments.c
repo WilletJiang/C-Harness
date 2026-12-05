@@ -1,8 +1,10 @@
 #include "app.h"
 #include "core/content_internal.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 static const char *image_mime(const char *name) {
     const char *ext = strrchr(name, '.');
@@ -17,8 +19,7 @@ static const char *image_mime(const char *name) {
     return !strcasecmp(ext, ".webp") ? "image/webp" : NULL;
 }
 
-static char *image_path(const char *arg) {
-    size_t len = strlen(arg);
+static char *image_path(const char *arg, size_t len) {
     char quote = len > 1 && (arg[0] == '\'' || arg[0] == '"') && arg[0] == arg[len - 1]
                      ? arg[0] : 0;
     if (quote) {
@@ -37,7 +38,9 @@ static char *image_path(const char *arg) {
     }
     size_t at = prefix;
     for (size_t i = 0; i < len; ++i) {
-        if (!quote && arg[i] == '\\' && i + 1 < len && strchr(" \\'\"", arg[i + 1]))
+        if (arg[i] == '\\' && i + 1 < len &&
+            ((!quote && strchr(" \\'\"`$&;|<>*?()[]{}#!~", arg[i + 1])) ||
+             (quote == '"' && strchr("\\\"`$", arg[i + 1]))))
             ++i;
         path[at++] = arg[i];
     }
@@ -54,6 +57,36 @@ void tui_clear_image(tui_app *app) {
     app->image_id[0] = app->image_name[0] = 0;
 }
 
+static ah_code attach_image(tui_app *app, const char *path, ah_error *error) {
+    const char *leaf = strrchr(path, '/');
+    const char *name = leaf ? leaf + 1 : path;
+    const char *mime = image_mime(name);
+    if (!mime)
+        return ah_fail(error, AH_INVALID, "Choose a PNG, JPEG, GIF, or WebP image");
+    char id[AH_ARTIFACT_ID_CAP];
+    content_blob *draft = NULL;
+    ah_code code;
+    if (app->session[0]) {
+        code = ah_artifact_import(app->cli->engine, app->session, path, mime, id, error);
+    } else {
+        draft = calloc(1, sizeof(*draft));
+        code = draft ? content_artifact_read(path, mime, draft, error)
+                     : ah_fail(error, AH_IO, "Cannot allocate image draft");
+    }
+    if (code != AH_OK) {
+        free(draft);
+        return code;
+    }
+    tui_clear_image(app);
+    app->draft_image = draft;
+    strcpy(app->image_id, draft ? draft->id : id);
+    // On filesystems with a 255-byte component limit, this keeps the entire name.
+    snprintf(app->image_name, sizeof(app->image_name), "%s", name);
+    app->status.notice_error = false;
+    app->notice[0] = 0;
+    return AH_OK;
+}
+
 ah_code tui_image_command(tui_app *app, const char *arg, ah_error *error) {
     while (*arg == ' ' || *arg == '\t')
         ++arg;
@@ -63,44 +96,42 @@ ah_code tui_image_command(tui_app *app, const char *arg, ah_error *error) {
         snprintf(app->notice, sizeof(app->notice), "Image removed from draft");
         return AH_OK;
     }
-    if (app->running || app->catalog_loading) {
-        snprintf(error->message, sizeof(error->message), "Attach an image after the current run pauses");
-        return AH_BUSY;
-    }
-    if (!*arg) {
-        snprintf(error->message, sizeof(error->message), "Usage: /image PATH or /image clear");
-        return AH_INVALID;
-    }
-    char *path = image_path(arg);
+    if (app->running || app->catalog_loading)
+        return ah_fail(error, AH_BUSY, "Attach an image after the current run pauses");
+    if (!*arg)
+        return ah_fail(error, AH_INVALID, "Usage: /image PATH or /image clear");
+    char *path = image_path(arg, strlen(arg));
     if (!path)
-        return AH_IO;
-    const char *leaf = strrchr(path, '/');
-    const char *name = leaf ? leaf + 1 : path;
-    const char *mime = image_mime(name);
-    ah_code code = AH_INVALID;
-    if (!mime) {
-        snprintf(error->message, sizeof(error->message), "Choose a PNG, JPEG, GIF, or WebP image");
-    } else {
-        char id[AH_ARTIFACT_ID_CAP];
-        content_blob *draft = NULL;
-        if (app->session[0]) {
-            code = ah_artifact_import(app->cli->engine, app->session, path, mime, id, error);
-        } else {
-            draft = calloc(1, sizeof(*draft));
-            code = draft ? content_artifact_read(path, mime, draft, error)
-                         : ah_fail(error, AH_IO, "Cannot allocate image draft");
-        }
-        if (code == AH_OK) {
-            tui_clear_image(app);
-            app->draft_image = draft;
-            strcpy(app->image_id, draft ? draft->id : id);
-            // On filesystems with a 255-byte component limit, this keeps the entire name.
-            snprintf(app->image_name, sizeof(app->image_name), "%s", name);
-            app->status.notice_error = false;
-            app->notice[0] = 0;
-        } else
-            free(draft);
+        return ah_fail(error, AH_IO, "Cannot allocate image path");
+    ah_code code = attach_image(app, path, error);
+    free(path);
+    return code;
+}
+
+ah_code tui_attach_image_path(tui_app *app, const char *text, size_t size, ah_error *error) {
+    if (!text || !size || size >= PATH_MAX || app->running || app->catalog_loading ||
+        app->auth.open || app->picker.open || app->pending_status[0] || app->reply_operation[0] ||
+        tui_viewing_child(app))
+        return AH_NOT_FOUND;
+    while (size && (*text == ' ' || *text == '\t')) {
+        ++text;
+        --size;
     }
+    while (size && (text[size - 1] == ' ' || text[size - 1] == '\t'))
+        --size;
+    if (!size || memchr(text, '\0', size) || memchr(text, '\r', size) || memchr(text, '\n', size))
+        return AH_NOT_FOUND;
+    const char *start = text + (*text == '\'' || *text == '"');
+    size_t length = size - (size_t)(start - text);
+    if (!length || (*start != '/' && (length < 2 || memcmp(start, "~/", 2))))
+        return AH_NOT_FOUND;
+    char *path = image_path(text, size);
+    if (!path)
+        return ah_fail(error, AH_IO, "Cannot allocate image path");
+    struct stat info;
+    ah_code code = path[0] == '/' && image_mime(path) && lstat(path, &info) == 0 && S_ISREG(info.st_mode)
+                       ? attach_image(app, path, error)
+                       : AH_NOT_FOUND;
     free(path);
     return code;
 }

@@ -49,7 +49,7 @@ ah_code core_session_step(ah_engine *e, core_session *session, bool *needs_model
 
 ah_code core_model_prepare(ah_engine *e, core_session *session, char **request, ah_error *error) {
     *request = NULL;
-    if (session->model_calls >= e->config.max_model_calls)
+    if (!core_calls_left(e->config.max_model_calls, session->model_calls))
         return ah_fail(error, AH_LIMIT, "model call budget exhausted");
     ah_code code = core_task_allow(e, session->id, true, 1, NULL, error);
     if (code == AH_OK)

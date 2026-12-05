@@ -213,9 +213,7 @@ ah_code core_tools_step(ah_engine *e, core_session *session, bool *pending, ah_e
         (!strcmp(first.status, "pending") || !strcmp(first.status, "executing") ||
          !strcmp(first.status, "parked") || !strcmp(first.status, "work_ready"))) {
         unsigned limit = core_jobs_capacity(e);
-        unsigned remaining = session->tool_calls < e->config.max_tool_calls
-                                 ? e->config.max_tool_calls - session->tool_calls
-                                 : 0;
+        unsigned remaining = core_calls_left(e->config.max_tool_calls, session->tool_calls);
         if (limit > remaining)
             limit = remaining;
         if (limit) {

@@ -393,7 +393,7 @@ bool tui_view_render_auth(tui_view *v, const tui_view_status *status, unsigned c
     // 1. Header row
     if (!view_newline(out, &lines))
         return false;
-    const char *title = a->onboarding ? ">_ ah  \xc2\xb7  Sign in & API setup"
+    const char *title = a->onboarding ? "ah  \xc2\xb7  Sign in & API setup"
                                       : "API & Account  \xc2\xb7  Configuration";
     char rhint[34];
     snprintf(rhint, sizeof(rhint), "^s %s  ·  esc %s",
@@ -475,7 +475,7 @@ bool tui_view_render_auth(tui_view *v, const tui_view_status *status, unsigned c
     // Text fields: 1=Endpoint, 2=API Key, 3=Model
     const char *ep = v->auth_endpoint.data ? v->auth_endpoint.data : "";
     bool can_keep = a->has_token && !a->chatgpt && a->endpoint && !strcmp(ep, a->endpoint);
-    const char *tok_ph = can_keep ? "Configured — leave blank to keep" : "Paste the API key";
+    const char *tok_ph = can_keep ? "Configured, leave blank to keep" : "Paste the API key";
 
     const char *labels[3] = {"API Endpoint", "API Key / Token", "Default Model"};
     const char *placeholders[3] = {

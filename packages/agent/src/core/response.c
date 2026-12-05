@@ -213,7 +213,7 @@ ah_code core_accept_response(ah_engine *e, core_session *session, const char *js
         pthread_mutex_lock(&e->mailbox_lock);
         bool queued = false;
         for (core_turn_input *message = e->mailbox_head; message; message = message->next) {
-            if (!strcmp(message->session, session->id)) {
+            if (!core_agent_action(message->kind) && !strcmp(message->session, session->id)) {
                 queued = true;
                 break;
             }

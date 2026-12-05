@@ -276,25 +276,24 @@ bool tui_view_render_picker(tui_view *v, const tui_view_status *status, unsigned
         unsigned col = 2;
         for (unsigned f = 0; f < FILTER_COUNT; ++f) {
             char pill[48];
-            int plen = snprintf(pill, sizeof(pill), " %s %zu ", labels[f], counts[f]);
+            int plen = snprintf(pill, sizeof(pill), "%s %zu", labels[f], counts[f]);
             if (plen <= 0)
                 continue;
             unsigned pw = (unsigned)plen;
-            if (col + pw + 1 > width)
+            if (col + pw + 3 > width)
                 break;
             if (f == v->pick_filter) {
-                if (!view_buf_puts(out, S_PILL_ON) || !view_buf_put(out, pill, (size_t)plen) ||
-                    !view_buf_puts(out, S_RST " "))
+                if (!view_buf_puts(out, S_BOLD "\xe2\x80\xba " ) || !view_buf_put(out, pill, (size_t)plen) ||
+                    !view_buf_puts(out, S_RST "   "))
                     return false;
+                pw += 2;
             } else {
-                const char *clr = f == 1 && counts[1] ? S_AMBER
-                                  : f == 2 && counts[2] ? S_ACCENT
-                                                        : S_DIM;
+                const char *clr = f == 1 && counts[1] ? S_AMBER : S_DIM;
                 if (!view_buf_puts(out, clr) || !view_buf_put(out, pill, (size_t)plen) ||
-                    !view_buf_puts(out, S_RST " "))
+                    !view_buf_puts(out, S_RST "   "))
                     return false;
             }
-            col += pw + 1;
+            col += pw + 3;
         }
     }
 

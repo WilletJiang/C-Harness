@@ -116,6 +116,7 @@ ah_code ah_context_json(ah_engine *e, const char *sid, char **json, ah_error *er
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_bool(doc, root, "enabled", e->context_enabled);
+    yyjson_mut_obj_add_uint(doc, root, "limit_bytes", e->config.max_context_bytes);
     yyjson_mut_obj_add_uint(doc, root, "trigger_bytes", e->context_policy.trigger_bytes);
     yyjson_mut_obj_add_uint(doc, root, "target_bytes", e->context_policy.target_bytes);
     yyjson_mut_obj_add_uint(doc, root, "reserve_bytes", e->context_policy.reserve_bytes);

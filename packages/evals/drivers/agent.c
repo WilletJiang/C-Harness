@@ -228,8 +228,6 @@ int main(int argc, char **argv) {
     config.run_timeout_ms = run_seconds * 1000;
     config.max_parallel_tools = parallel;
     if (argc == 7) {
-        config.max_model_calls = 1024;
-        config.max_tool_calls = 4096;
         config.max_context_bytes = 8 * 1024 * 1024;
         config.max_output_bytes = 4 * 1024 * 1024;
         config.max_tool_arguments_bytes = 1024 * 1024;

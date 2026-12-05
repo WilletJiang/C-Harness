@@ -98,10 +98,13 @@ typedef struct {
     unsigned active_tools; // number of tools currently executing
     const char *model;
     const char *session;
+    const char *agent;
     const char *state;
     const char *cwd;
     const char *branch;
     unsigned turn;
+    unsigned context_left;
+    bool context_pressure;
     bool has_pending;
     const char *notice;
     bool notice_error;
@@ -128,6 +131,7 @@ void tui_view_select_picker(tui_view *, size_t row);
 tui_action tui_view_key(tui_view *, const tui_view_status *, tui_key, const char *, size_t);
 // Commit a successful submission or command. A failed action preserves the draft.
 void tui_view_accept(tui_view *, tui_action_kind);
+const char *tui_view_draft(const tui_view *, size_t *);
 // Read the current form fields after TUI_AUTH_SAVE. Pointers remain valid until next view call.
 bool tui_view_auth_values(const tui_view *, const char **endpoint, const char **token,
                           const char **model, bool *chatgpt);

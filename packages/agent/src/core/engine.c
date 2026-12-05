@@ -17,8 +17,6 @@ void ah_config_init(ah_config *c) {
     c->max_context_bytes = 1024 * 1024;
     c->max_output_bytes = 1024 * 1024;
     c->max_tool_arguments_bytes = 64 * 1024;
-    c->max_model_calls = 32;
-    c->max_tool_calls = 128;
     c->run_timeout_ms = 300000;
     c->tool_timeout_ms = 30000;
     c->max_parallel_tools = 4;
@@ -28,8 +26,7 @@ ah_code ah_open(const ah_config *config, ah_engine **out, ah_error *err) {
     if (out)
         *out = NULL;
     if (!config || !out || !config->database_path || !config->provider.complete ||
-        !config->max_context_bytes || !config->max_output_bytes ||
-        !config->max_tool_arguments_bytes || !config->max_model_calls || !config->max_tool_calls ||
+        !config->max_context_bytes || !config->max_output_bytes || !config->max_tool_arguments_bytes ||
         !config->run_timeout_ms || !config->tool_timeout_ms || config->max_parallel_tools > 16 ||
         (config->max_model_tool_bytes && config->max_model_tool_bytes < 1024))
         return ah_fail(err, AH_INVALID,

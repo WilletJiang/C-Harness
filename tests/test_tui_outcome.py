@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import shlex
 import sqlite3
 import struct
 import subprocess
@@ -96,8 +97,19 @@ def exercise(binary, root, db, env, opts):
         os.write(master, b"/context\r")
         receive(master, b'"enabled": true')
         os.write(master, b'/image "draft image.png"\r')
-        receive(master, b"draft image.png")
-        os.write(master, b"Continue with the next question.\r")
+        receive(master, b"Image  draft image.png")
+        os.write(master, b"/image clear\r")
+        receive(master, b"Image removed from draft")
+        path = str(root / "draft image.png")
+        os.write(master, shlex.quote(path).encode() + b"\r")
+        receive(master, b"Image  draft image.png")
+        os.write(master, b"/image clear\r")
+        receive(master, b"Image removed from draft")
+        os.write(master, b"\x1b[200~Continue with the next question.\x1b[201~")
+        escaped = path.replace(" ", "\\ ").encode()
+        os.write(master, b"\x1b[200~" + escaped + b" \x1b[201~")
+        receive(master, b"Image  draft image.png")
+        os.write(master, b"\r")
         receive(master, b"Recovered turn.")
         with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
             assert conn.execute("SELECT COUNT(*) FROM events WHERE type='tool.started'").fetchone() == (1,)

@@ -368,8 +368,10 @@ ah_code ah_sessions_json(ah_engine *e, char **json, ah_error *err) {
         return ah_fail(err, AH_INVALID, "engine and output required");
     sqlite3_stmt *s = NULL;
     ah_code rc = core_prepare(
-        e, "SELECT id,model,state,turn,model_calls,tool_calls FROM sessions ORDER BY rowid", &s,
-        err);
+        e, "SELECT s.id,s.model,s.state,s.turn,s.model_calls,s.tool_calls FROM sessions s "
+           "WHERE NOT EXISTS(SELECT 1 FROM agent_nodes n WHERE n.session_id=s.id "
+           "AND n.root_id<>s.id) ORDER BY s.rowid",
+        &s, err);
     if (rc != AH_OK)
         return rc;
     yyjson_mut_doc *d = ah_mut_doc_new();
@@ -448,7 +450,10 @@ ah_code ah_session_json(ah_engine *e, const char *sid, char **json, ah_error *er
         return ah_fail(err, AH_INVALID, "engine, session and output required");
     sqlite3_stmt *s = NULL;
     ah_code rc = core_prepare(
-        e, "SELECT id,model,state,turn,model_calls,tool_calls FROM sessions WHERE id=?", &s, err);
+        e,
+        "SELECT s.id,s.model,s.state,s.turn,s.model_calls,s.tool_calls,n.root_id,n.name "
+        "FROM sessions s LEFT JOIN agent_nodes n ON n.session_id=s.id WHERE s.id=?",
+        &s, err);
     if (rc != AH_OK)
         return rc;
     sqlite3_bind_text(s, 1, sid, -1, SQLITE_TRANSIENT);
@@ -465,6 +470,10 @@ ah_code ah_session_json(ah_engine *e, const char *sid, char **json, ah_error *er
     ah_state state = (ah_state)sqlite3_column_int(s, 2);
     yyjson_mut_val *o = session_value(d, s);
     yyjson_mut_doc_set_root(d, o);
+    if (sqlite3_column_type(s, 6) != SQLITE_NULL) {
+        yyjson_mut_obj_add_strcpy(d, o, "agent_root", (const char *)sqlite3_column_text(s, 6));
+        yyjson_mut_obj_add_strcpy(d, o, "agent_name", (const char *)sqlite3_column_text(s, 7));
+    }
     sqlite3_finalize(s);
     core_operation op;
     rc = core_pending_operation(e, sid, state, &op, err);

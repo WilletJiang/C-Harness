@@ -11,11 +11,6 @@ uint64_t core_wall_ms(void) {
 
 ah_code core_task_allow(ah_engine *e, const char *sid, bool model, unsigned requested,
                         unsigned *remaining, ah_error *error) {
-    if (e->agents_enabled) {
-        ah_code allowed = agents_allow(e, sid, model, requested, remaining, error);
-        if (allowed != AH_OK)
-            return allowed;
-    }
     sqlite3_stmt *s = NULL;
     ah_code code = core_prepare(
         e,
@@ -51,9 +46,9 @@ ah_code core_task_allow(ah_engine *e, const char *sid, bool model, unsigned requ
 ah_code core_task_charge(ah_engine *e, const char *sid, bool model, unsigned count,
                          ah_error *error) {
     if (e->agents_enabled) {
-        ah_code charged = agents_charge(e, sid, model, count, error);
-        if (charged != AH_OK)
-            return charged;
+        ah_code recorded = agents_count_calls(e, sid, model, count, error);
+        if (recorded != AH_OK)
+            return recorded;
     }
     sqlite3_stmt *s = NULL;
     ah_code code =

@@ -108,10 +108,11 @@ static ah_code add_sessions(session_list *list, ah_reader *reader, const char *d
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ah_free(json);
     yyjson_val *sessions = yyjson_doc_get_root(doc);
+    const char *current_session = app->root_session[0] ? app->root_session : app->session;
     size_t count = 0, i, total;
     yyjson_val *item;
     yyjson_arr_foreach(sessions, i, total, item)
-        count += list_session(item, app->session);
+        count += list_session(item, current_session);
     size_t row = app->pick_count;
     if (!yyjson_is_arr(sessions) || !tui_picker_extend(app, count)) {
         yyjson_doc_free(doc);
@@ -119,12 +120,12 @@ static ah_code add_sessions(session_list *list, ah_reader *reader, const char *d
     }
     for (i = yyjson_arr_size(sessions); i > 0; --i) {
         item = yyjson_arr_get(sessions, i - 1);
-        if (!list_session(item, app->session))
+        if (!list_session(item, current_session))
             continue;
         const char *id = field(item, "id"), *state = field(item, "state"), *model = field(item, "model");
         uint64_t turn = yyjson_get_uint(yyjson_obj_get(item, "turn"));
         uint64_t calls = yyjson_get_uint(yyjson_obj_get(item, "model_calls"));
-        bool current = !strcmp(id, app->session);
+        bool current = !strcmp(id, current_session);
         if (current)
             list->selected = row;
         size_t id_len = strlen(id);
@@ -200,12 +201,14 @@ ah_code tui_open_sessions_picker(tui_app *app, ah_error *error) {
 }
 
 static void reset_conversation_view(tui_app *app) {
+    tui_activity_flush(app);
     app->ask_seen[0] = 0;
     app->reply_operation[0] = 0;
-    if (strcmp(app->pending_session, app->session)) {
+    if (!app->session[0]) {
         app->pending_ask = false;
         app->pending_background = false;
-        app->pending_session[0] = app->operation[0] = app->pending_status[0] = 0;
+        app->root_session[0] = app->agent_name[0] = app->queued_operation[0] = 0;
+        app->operation[0] = app->pending_status[0] = 0;
         app->pending_tool[0] = app->pending_summary[0] = 0;
     }
     app->active_tool[0] = 0;
@@ -224,11 +227,35 @@ static void reset_conversation_view(tui_app *app) {
     tui_print_banner(app);
 }
 
+ah_code tui_focus_agent(tui_app *app, const char *target, ah_error *error) {
+    if (!target || strlen(target) != AH_ID_CAP - 1)
+        return ah_fail(error, AH_INVALID, "Invalid agent session");
+    if (!strcmp(target, app->session)) {
+        tui_picker_close(app);
+        return AH_OK;
+    }
+    char previous[AH_ID_CAP];
+    strcpy(previous, app->session);
+    strcpy(app->session, target);
+    ah_code code = tui_snapshot(app, app->session, true, error);
+    if (code != AH_OK) {
+        strcpy(app->session, previous);
+        return code;
+    }
+    reset_conversation_view(app);
+    tui_stream_focus(app);
+    app->restore_history = true;
+    tui_restore_history(app);
+    return AH_OK;
+}
+
 ah_code tui_open_draft(tui_app *app, const char *model, const char *effort, ah_error *error) {
     if (app->running || app->catalog_loading)
         return ah_fail(error, AH_BUSY, "Available when execution pauses");
     app->session[0] = 0;
     app->turn = 0;
+    app->context_bytes = 0;
+    app->context_reported = false;
     snprintf(app->state, sizeof(app->state), "idle");
     snprintf(app->model, sizeof(app->model), "%s", model);
     snprintf(app->effort, sizeof(app->effort), "%s", effort);
@@ -253,7 +280,7 @@ static ah_code switch_database(tui_app *app, const char *database, const char *t
     if (code == AH_OK)
         code = ah_reader_open_with_writer(path, &reader, error);
     if (code == AH_OK)
-        code = ah_reader_set_busy_timeout(reader, 0, error);
+        code = ah_reader_set_busy_timeout(reader, READER_WAIT_MS, error);
     if (code == AH_OK) {
         char previous[AH_ID_CAP];
         strcpy(previous, app->session);
@@ -321,6 +348,6 @@ ah_code tui_switch_session(tui_app *app, const char *target, ah_error *error) {
         return code;
     tui_models_sync(app);
     reset_conversation_view(app);
-    (void)tui_history_page(app, app->cursor + 1, error);
+    (void)tui_history_page(app, app->cursor + 1, false, error);
     return AH_OK;
 }

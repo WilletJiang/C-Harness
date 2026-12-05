@@ -34,7 +34,9 @@ static yyjson_doc *catalog_summary(yyjson_val *entries, bool chatgpt) {
     size_t i, n;
     yyjson_val *entry;
     const char *const keys[] = {chatgpt ? "slug" : "id", "display_name",
-                               "default_reasoning_level", "supported_reasoning_levels"};
+                               "default_reasoning_level", "supported_reasoning_levels",
+                               "context_window", "max_context_window", "context_length",
+                               "auto_compact_token_limit", "supports_experimental_context"};
     yyjson_arr_foreach(entries, i, n, entry) {
         if (!ok || yyjson_mut_arr_size(models) == MODEL_ROWS)
             break;
@@ -63,6 +65,45 @@ static yyjson_val *model_entry(tui_app *app, const char *id) {
             return entry;
     }
     return NULL;
+}
+
+size_t tui_model_context_limit(tui_app *app) {
+    yyjson_val *entry = model_entry(app, app->model);
+    uint64_t limit = yyjson_get_uint(yyjson_obj_get(entry, "context_window"));
+    if (!limit)
+        limit = yyjson_get_uint(yyjson_obj_get(entry, "max_context_window"));
+    if (!limit)
+        limit = yyjson_get_uint(yyjson_obj_get(entry, "context_length"));
+    size_t local = app->cli->context_limit / CLI_CONTEXT_BYTES_PER_TOKEN;
+    return limit >= 1024 && limit < local ? (size_t)limit : local;
+}
+
+ah_context_config tui_model_context_policy(tui_app *app) {
+    ah_context_config policy = app->cli->context_policy;
+    size_t bytes = app->cli->context_limit;
+    if (!policy.trigger_bytes)
+        policy.trigger_bytes = bytes - bytes / 4;
+    if (!policy.target_bytes)
+        policy.target_bytes = bytes / 2;
+    size_t limit = tui_model_context_limit(app);
+    size_t cap = limit < bytes / CLI_CONTEXT_BYTES_PER_TOKEN ? limit * 9 / 10 : limit;
+    yyjson_val *entry = model_entry(app, app->model);
+    uint64_t suggested = yyjson_get_uint(yyjson_obj_get(entry, "auto_compact_token_limit"));
+    if (suggested >= 512 && suggested < cap)
+        cap = (size_t)suggested;
+    size_t cap_bytes = cap * CLI_CONTEXT_BYTES_PER_TOKEN;
+    if (policy.trigger_bytes > cap_bytes) {
+        policy.trigger_bytes = cap_bytes;
+        if (policy.target_bytes >= policy.trigger_bytes)
+            policy.target_bytes = cap_bytes * 3 / 4;
+    }
+    if (!policy.compact_threshold_tokens &&
+        (!strcmp(app->endpoint, "https://api.openai.com/v1/responses") ||
+         yyjson_is_true(yyjson_obj_get(entry, "supports_experimental_context"))))
+        policy.compact_threshold_tokens = (unsigned)(policy.trigger_bytes / CLI_CONTEXT_BYTES_PER_TOKEN);
+    if (policy.compact_threshold_tokens > cap)
+        policy.compact_threshold_tokens = (unsigned)cap;
+    return policy;
 }
 
 static void open_picker(tui_app *app, tui_pick_kind kind, const char *title, const char *subtitle,

@@ -249,6 +249,14 @@ static ah_code suspend_jobs(agent_scheduler *scheduler, ah_error *error) {
     return code;
 }
 
+static bool action_ready(void *context, const char *session) {
+    agent_scheduler *scheduler = context;
+    for (size_t i = 0; i < scheduler->count; ++i)
+        if (!strcmp(scheduler->jobs[i]->session.id, session))
+            return scheduler->jobs[i]->handle == NULL;
+    return true;
+}
+
 ah_code agents_run(ah_engine *e, const char *sid, ah_error *error) {
     ah_code code = core_guard(e, error);
     if (code != AH_OK)
@@ -280,7 +288,7 @@ ah_code agents_run(ah_engine *e, const char *sid, ah_error *error) {
     e->running = true;
     e->yield = pump_models;
     e->yield_context = &scheduler;
-    core_mailbox_active(e, scheduler.root, scheduler.jobs[0]->session.turn);
+    core_mailbox_agent_tree(e, scheduler.root, scheduler.jobs[0]->session.turn);
     while (code == AH_OK) {
         e->deadline = scheduler.deadline;
         if (core_cancelled(e)) {
@@ -291,6 +299,8 @@ ah_code agents_run(ah_engine *e, const char *sid, ah_error *error) {
             break;
         }
         code = refresh(&scheduler, error);
+        if (code == AH_OK)
+            code = core_drain_agent_actions(e, scheduler.root, action_ready, &scheduler, error);
         if (code != AH_OK)
             break;
         /* Restore interrupted children before a parent's join can mistake the
@@ -364,6 +374,8 @@ ah_code agents_run(ah_engine *e, const char *sid, ah_error *error) {
     if (code != AH_OK) {
         ah_error cleanup_error = {0};
         ah_code saved = suspend_jobs(&scheduler, &cleanup_error);
+        if (saved == AH_OK)
+            saved = core_drain_agent_actions(e, scheduler.root, NULL, NULL, &cleanup_error);
         if (saved == AH_OK)
             saved = core_drain_inputs(e, &scheduler.jobs[0]->session, false, NULL, &cleanup_error);
         if (saved != AH_OK) {

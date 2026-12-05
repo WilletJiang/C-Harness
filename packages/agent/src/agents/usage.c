@@ -1,6 +1,23 @@
 #include "agents_internal.h"
 #include <limits.h>
 
+ah_code agents_count_calls(ah_engine *e, const char *sid, bool model, unsigned count,
+                           ah_error *err) {
+    sqlite3_stmt *stmt = NULL;
+    ah_code code = core_prepare(
+        e,
+        model ? "UPDATE agent_trees SET model_used=model_used+? WHERE root_id="
+                "(SELECT root_id FROM agent_nodes WHERE session_id=?)"
+              : "UPDATE agent_trees SET tool_used=tool_used+? WHERE root_id="
+                "(SELECT root_id FROM agent_nodes WHERE session_id=?)",
+        &stmt, err);
+    if (code != AH_OK)
+        return code;
+    sqlite3_bind_int64(stmt, 1, count);
+    sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_TRANSIENT);
+    return core_done(e, stmt, err);
+}
+
 static ah_code tokens(yyjson_val *object, const char *key, bool required, unsigned *out,
                       ah_error *err) {
     yyjson_val *value = yyjson_obj_get(object, key);

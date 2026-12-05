@@ -5,12 +5,13 @@
 
 struct tui_stream {
     struct tui_stream *next;
-    uint64_t sequence;
+    char session[AH_ID_CAP];
+    uint64_t sequence, end;
     char *text;
     size_t size, capacity, shown;
     size_t scanned, boundary, fence_width;
     char fence, math;
-    bool truncated;
+    bool structured, truncated;
 };
 
 enum { STREAM_LIMIT = 4 * 1024 * 1024 };
@@ -30,25 +31,29 @@ static void stream_free(tui_stream *stream) {
 }
 
 void tui_stream_observe(tui_app *app, const ah_event *event) {
-    if (!strcmp(event->type, "model.started")) {
-        app->stream_attempt = event->seq;
+    bool start = !strcmp(event->type, "model.started");
+    bool end = tui_stream_end(event);
+    bool delta = !strcmp(event->type, "model.delta") && event->json;
+    if (!event->session_id || (!start && !end && !delta))
         return;
-    }
-    if (strcmp(event->type, "model.delta") || !event->json || !app->stream_attempt)
-        return;
-    yyjson_doc *doc = yyjson_read(event->json, strlen(event->json), 0);
+    yyjson_doc *doc = delta ? yyjson_read(event->json, strlen(event->json), 0) : NULL;
     yyjson_val *value = yyjson_obj_get(yyjson_doc_get_root(doc), "text");
     size_t length = yyjson_get_len(value);
     const char *text = yyjson_get_str(value);
-    if (text && length) {
-        pthread_mutex_lock(&app->preview_lock);
-        tui_stream **slot = stream_slot(app, app->stream_attempt);
-        if (!*slot) {
-            *slot = calloc(1, sizeof(**slot));
-            if (*slot)
-                (*slot)->sequence = app->stream_attempt;
+    pthread_mutex_lock(&app->preview_lock);
+    tui_stream *stream = app->streams;
+    while (stream && (stream->end || strcmp(stream->session, event->session_id)))
+        stream = stream->next;
+    if (start || end) {
+        if (stream)
+            stream->end = event->seq;
+        if (start && (stream = calloc(1, sizeof(*stream)))) {
+            strcpy(stream->session, event->session_id);
+            stream->sequence = event->seq;
+            stream->next = app->streams;
+            app->streams = stream;
         }
-        tui_stream *stream = *slot;
+    } else if (text && length) {
         if (stream && !stream->truncated && length <= STREAM_LIMIT - app->stream_bytes) {
             size_t needed = stream->size + length;
             if (needed > stream->capacity) {
@@ -71,17 +76,66 @@ void tui_stream_observe(tui_app *app, const ah_event *event) {
         } else if (stream) {
             stream->truncated = true;
         }
-        pthread_mutex_unlock(&app->preview_lock);
     }
+    pthread_mutex_unlock(&app->preview_lock);
     yyjson_doc_free(doc);
 }
 
-/* A blank line seals a block unless it belongs to a fenced code or display
- * math block. Keep the unfinished block in the redrawable footer. */
+bool tui_stream_end(const ah_event *event) {
+    return !strcmp(event->type, "model.completed") || !strcmp(event->type, "model.interrupted") ||
+           !strcmp(event->type, "model.late_result") || !strcmp(event->type, "agent.interrupted") ||
+           !strcmp(event->type, "agent.suspended") || !strcmp(event->type, "run.failed") ||
+           !strcmp(event->type, "run.stopped");
+}
+
+void tui_stream_prune(tui_app *app, uint64_t through) {
+    pthread_mutex_lock(&app->preview_lock);
+    tui_stream **link = &app->streams;
+    while (*link) {
+        tui_stream *stream = *link;
+        if (stream->end && stream->end <= through) {
+            *link = stream->next;
+            app->stream_bytes -= stream->size;
+            stream_free(stream);
+        } else {
+            link = &stream->next;
+        }
+    }
+    pthread_mutex_unlock(&app->preview_lock);
+}
+
+void tui_stream_focus(tui_app *app) {
+    app->stream_active = 0;
+    app->preview[0] = 0;
+    tui_stream_prune(app, app->cursor);
+    pthread_mutex_lock(&app->preview_lock);
+    for (tui_stream *stream = app->streams; stream; stream = stream->next) {
+        if (stream->sequence <= app->cursor && !strcmp(stream->session, app->session)) {
+            stream->shown = stream->scanned = stream->boundary = stream->fence_width = 0;
+            stream->fence = stream->math = 0;
+            stream->structured = false;
+            app->stream_active = stream->sequence;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&app->preview_lock);
+}
+
+static bool open_container(const char *head, size_t length) {
+    if (*head == '>' || *head == ' ' || *head == '\t')
+        return true;
+    size_t i = 0;
+    while (i < length && i < 9 && head[i] >= '0' && head[i] <= '9')
+        ++i;
+    if (i ? i == length || (head[i] != '.' && head[i] != ')') : !strchr("-*+", *head))
+        return false;
+    return i + 1 == length || head[i + 1] == ' ' || head[i + 1] == '\t';
+}
+
 static void scan_blocks(tui_stream *stream) {
     const char *text = stream->text;
     char fence = stream->fence, math = stream->math;
-    while (stream->scanned < stream->size) {
+    while (!stream->structured && stream->scanned < stream->size) {
         const char *start = text + stream->scanned;
         const char *nl = memchr(start, '\n', stream->size - stream->scanned);
         if (!nl)
@@ -120,6 +174,8 @@ static void scan_blocks(tui_stream *stream) {
         } else if (math == '$' && length >= 2 && !memcmp(end - 2, "$$", 2)) {
             math = 0;
         }
+        if (!math && length && (open_container(head, length) || memchr(head, '[', length)))
+            stream->structured = true;
         if (!length && !math)
             stream->boundary = stream->scanned;
     }
@@ -127,26 +183,13 @@ static void scan_blocks(tui_stream *stream) {
     stream->math = math;
 }
 
-static size_t plain_boundary(const char *text, size_t size, unsigned cols) {
-    size_t width = cols < 16 ? 16 : cols;
-    if (size < 2 * width)
-        return 0;
-    size_t cut = size - width;
-    while (cut > width / 2 && text[cut - 1] != ' ' && text[cut - 1] != '\t')
-        --cut;
-    if (cut <= width / 2) {
-        cut = size - width;
-        while (cut && ((unsigned char)text[cut] & 0xc0) == 0x80)
-            --cut;
-    }
-    return cut;
-}
-
 static void print_assistant(tui_app *app, bool first) {
     if (first)
         tui_block_begin(app, TUI_BLOCK_ASSISTANT);
-    else
+    else {
         tui_terminal_clear(&app->tty);
+        fputc('\n', stdout);
+    }
 }
 
 void tui_stream_render(tui_app *app) {
@@ -157,23 +200,17 @@ void tui_stream_render(tui_app *app) {
     tui_stream *stream = *stream_slot(app, app->stream_active);
     char *chunk = NULL;
     size_t cut = 0;
-    bool plain = false, first = false;
+    bool first = false;
     if (stream && stream->size > stream->shown) {
         const char *tail = stream->text + stream->shown;
         size_t size = stream->size - stream->shown;
         scan_blocks(stream);
         if (stream->boundary > stream->shown)
             cut = stream->boundary - stream->shown;
-        if (!cut && !stream->fence && !stream->math && stream->scanned == stream->shown) {
-            cut = plain_boundary(tail, size, app->cols);
-            plain = true;
-        }
         if (cut && (chunk = malloc(cut))) {
             memcpy(chunk, tail, cut);
             first = !stream->shown;
             stream->shown += cut;
-            if (plain)
-                stream->scanned = stream->shown;
             tail += cut;
             size -= cut;
         }
@@ -184,16 +221,12 @@ void tui_stream_render(tui_app *app) {
         app->preview[size - start] = 0;
     }
     pthread_mutex_unlock(&app->preview_lock);
+    if (chunk || app->preview[0])
+        tui_activity_flush(app);
     if (!chunk)
         return;
     print_assistant(app, first);
-    if (plain) {
-        fputs("  ", stdout);
-        tui_safe_text(stdout, chunk, cut);
-        fputc('\n', stdout);
-    } else {
-        tui_markdown_graphics(stdout, chunk, cut, app->cols, &app->graphics);
-    }
+    tui_markdown_graphics(stdout, chunk, cut, app->cols, &app->graphics);
     free(chunk);
 }
 

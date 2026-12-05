@@ -38,7 +38,7 @@ ah_code agents_execute(ah_engine *e, core_session *session, core_operation *op, 
         return ah_fail(err, AH_PROTOCOL, "only join may own a durable agent wait");
     if (!waiting && strcmp(op->status, "pending") && strcmp(op->status, "approved"))
         return ah_fail(err, AH_PROTOCOL, "unexpected coordination operation status");
-    if (!waiting && session->tool_calls >= e->config.max_tool_calls)
+    if (!waiting && !core_calls_left(e->config.max_tool_calls, session->tool_calls))
         return ah_fail(err, AH_LIMIT, "tool call budget exhausted");
     ah_code rc = waiting ? AH_OK : core_task_allow(e, session->id, false, 1, NULL, err);
     if (rc != AH_OK)

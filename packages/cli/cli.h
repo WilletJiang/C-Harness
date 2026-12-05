@@ -4,8 +4,10 @@
 #include "ah/responses.h"
 #include "ah/tools.h"
 #include "yyjson.h"
+#include "ah/context.h"
 #include <pthread.h>
 typedef enum { CLI_OPTION_UNHANDLED, CLI_OPTION_HANDLED, CLI_OPTION_INVALID } cli_option_status;
+enum { CLI_CONTEXT_BYTES_PER_TOKEN = 4 };
 typedef struct {
     ah_engine *engine;
     ah_local_tools *local_tools;
@@ -14,6 +16,8 @@ typedef struct {
     bool rpc;
     const char *workspace;
     char *owned_database;
+    size_t context_limit;
+    ah_context_config context_policy;
     ah_observer event_sink;
     void *event_context;
 } cli_context;

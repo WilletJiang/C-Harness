@@ -18,7 +18,7 @@ static bool protected_item(yyjson_val *item) {
 ah_code core_context_compact(ah_engine *e, core_session *session, size_t request_bytes,
                              bool *changed, ah_error *error) {
     *changed = false;
-    if (!e->context_enabled || request_bytes <= e->context_policy.trigger_bytes)
+    if (!e->context_enabled || request_bytes < e->context_policy.trigger_bytes)
         return AH_OK;
     sqlite3_stmt *s = NULL;
     ah_code rc = core_prepare(

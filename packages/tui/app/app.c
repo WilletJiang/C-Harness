@@ -91,10 +91,24 @@ static void sync_status(tui_app *app) {
         app->status.model = app->model_label;
     }
     app->status.session = app->session;
+    bool child = tui_viewing_child(app);
+    app->status.agent = child ? app->agent_name : NULL;
+    app->status.busy =
+        app->running && (!child || !strcmp(app->state, "running") || !strcmp(app->state, "ready") ||
+                         !strcmp(app->state, "waiting_agents"));
     app->status.state = app->state;
     app->status.cwd = app->cwd;
     app->status.branch = app->branch;
     app->status.turn = app->turn;
+    uint64_t limit = tui_model_context_limit(app);
+    uint64_t used = app->context_reported ? app->context_tokens
+                                         : app->context_bytes / CLI_CONTEXT_BYTES_PER_TOKEN;
+    uint64_t left = used < limit ? limit - used : 0;
+    ah_context_config context = tui_model_context_policy(app);
+    unsigned trigger = context.compact_threshold_tokens ? context.compact_threshold_tokens
+                       : (unsigned)(context.trigger_bytes / CLI_CONTEXT_BYTES_PER_TOKEN);
+    app->status.context_left = limit ? (unsigned)((left * 100 + limit / 2) / limit) : 0;
+    app->status.context_pressure = used >= trigger;
     app->status.notice = !app->notice[0] && !app->running && !strcmp(app->state, "outcome_unknown")
                              ? "Tool result unconfirmed. Send a new message." : app->notice;
     app->status.image_name = app->image_name;
@@ -102,12 +116,16 @@ static void sync_status(tui_app *app) {
     pthread_mutex_lock(&app->preview_lock);
     memcpy(app->network_label, app->network_status, sizeof(app->network_label));
     pthread_mutex_unlock(&app->preview_lock);
-    app->status.activity = app->active_tool[0] ? app->active_tool :
-                           app->running && app->network_label[0] ? app->network_label : NULL;
+    tui_activity_heading(app, app->activity_label, sizeof(app->activity_label));
+    app->status.activity = app->active_tool[0]                               ? app->active_tool
+                           : app->activity_label[0]                          ? app->activity_label
+                           : app->running && !child && app->network_label[0] ? app->network_label
+                                                                             : NULL;
     app->status.active_tools = app->active_tools;
     app->status.has_pending = app->pending_status[0] != 0;
     app->pending_card = (tui_pending_card){
-        .active = !app->running && app->pending_status[0] != 0,
+        .active = app->pending_status[0] != 0 && strcmp(app->queued_operation, app->operation) &&
+                  (!app->running || child || !app->pending_background),
         .kind = app->pending_status,
         .operation = app->operation,
         .tool = app->pending_tool,
@@ -128,13 +146,17 @@ static void *run_worker(void *opaque) {
     tui_app *app = opaque;
     app->run_code = app->chatgpt ? tui_oauth_refresh(app->responses, &app->run_error) : AH_OK;
     if (app->run_code == AH_OK)
-        app->run_code = ah_run(app->cli->engine, app->session, &app->run_error);
+        app->run_code = ah_run(app->cli->engine, app->run_session, &app->run_error);
     atomic_store(&app->worker_done, true);
     tui_notify(app->wake[1]);
     return NULL;
 }
 
 bool tui_start_run(tui_app *app, ah_error *error) {
+    ah_context_config context = tui_model_context_policy(app);
+    if (ah_context_enable(app->cli->engine, &context, error) != AH_OK)
+        return false;
+    strcpy(app->run_session, app->root_session[0] ? app->root_session : app->session);
     tui_graphics_colors(&app->graphics);
     memset(&app->run_error, 0, sizeof(app->run_error));
     app->network_status[0] = 0;
@@ -161,13 +183,10 @@ static void finish_run(tui_app *app) {
     app->active_tools = 0;
     tui_stream_abort(app, "Response interrupted");
     tui_stream_free(app);
+    tui_activity_flush(app);
     ah_error error = {0};
-    char pending[AH_ID_CAP];
-    memcpy(pending, app->pending_session, sizeof(pending));
     ah_code code = tui_snapshot(app, app->session, false, &error);
-    if (code == AH_OK && pending[0] && strcmp(pending, app->session) &&
-        (!app->operation[0] || strcmp(app->pending_session, app->session)))
-        code = tui_snapshot(app, pending, false, &error);
+    app->queued_operation[0] = 0;
     if (app->run_code == AH_AUTH && app->chatgpt && !app->network_permission_denied) {
         app->has_token = false;
         tui_auth_open(app, false);
@@ -318,7 +337,7 @@ ah_code cli_tui(cli_context *cli, ah_responses *responses, const char *database,
     code = ah_reader_open_with_writer(database, &app.reader, error);
     if (code != AH_OK)
         goto done;
-    code = ah_reader_set_busy_timeout(app.reader, 0, error);
+    code = ah_reader_set_busy_timeout(app.reader, READER_WAIT_MS, error);
     if (code != AH_OK)
         goto done;
     tui_terminal_size(&app.cols, &app.rows);

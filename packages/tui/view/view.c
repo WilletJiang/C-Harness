@@ -417,6 +417,11 @@ tui_action tui_view_key(tui_view *v, const tui_view_status *status, tui_key key,
     return none;
 }
 
+const char *tui_view_draft(const tui_view *v, size_t *size) {
+    *size = v->draft.len;
+    return v->draft.data;
+}
+
 void tui_view_accept(tui_view *v, tui_action_kind kind) {
     if (!v || (kind != TUI_SUBMIT && kind != TUI_COMMAND))
         return;

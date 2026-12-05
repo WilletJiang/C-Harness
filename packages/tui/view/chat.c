@@ -4,11 +4,71 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BUSY_PULSE_MS = 250, PALETTE_ROWS = 6, PREVIEW_ROWS = 5 };
+enum { BUSY_PULSE_MS = 85, PALETTE_ROWS = 6, PREVIEW_ROWS = 5 };
+
+static bool render_busy(text_buf *out, const tui_view_status *status, unsigned width,
+                        unsigned *lines, bool streaming, uint64_t now_ms) {
+    static const char *const pulse[] = {"⠉", "⠚", "⠴", "⢤", "⣀", "⡤", "⠦", "⠓"};
+    const char *spin = pulse[(now_ms / BUSY_PULSE_MS) % (sizeof(pulse) / sizeof(*pulse))];
+    const char *label = streaming ? "Streaming" : "Working";
+    const char *activity = status->activity;
+    const char hint[] = "esc to cancel";
+    const unsigned hint_width = sizeof(hint) - 1;
+    unsigned inset = width > 4 ? 2 : 0;
+    if (!view_newline(out, lines) || !view_buf_repeat(out, " ", inset) ||
+        !view_buf_puts(out, S_AMBER) || !view_buf_puts(out, spin) || !view_buf_puts(out, S_RST))
+        return false;
+    if (width <= inset + 2)
+        return true;
+
+    unsigned label_width;
+    unsigned used = inset + 2;
+    if (!view_buf_puts(out, " ") ||
+        !view_emit_line(out, label, strlen(label), width - used, &label_width))
+        return false;
+    used += label_width;
+    bool has_activity = activity && *activity;
+    bool show_hint = width - used >= hint_width + (has_activity ? 19u : 3u);
+    unsigned room = width - used - (show_hint ? hint_width + 3 : 0);
+    if (has_activity && room > 2) {
+        char extra[24] = "";
+        unsigned extra_width = 0;
+        if (status->active_tools > 1) {
+            extra_width = (unsigned)snprintf(extra, sizeof(extra), " (+%u)", status->active_tools - 1);
+            if (extra_width + 10 > room)
+                extra_width = 0;
+        }
+        unsigned activity_width;
+        if (!view_buf_puts(out, "  " S_DIM) ||
+            !view_emit_line(out, activity, strlen(activity), room - 2 - extra_width, &activity_width) ||
+            (extra_width && !view_buf_puts(out, extra)) || !view_buf_puts(out, S_RST))
+            return false;
+        used += 2 + activity_width + extra_width;
+    }
+    return !show_hint || (view_buf_repeat(out, " ", width - used - hint_width - 1) &&
+                          view_buf_puts(out, S_FAINT) && view_buf_puts(out, hint) &&
+                          view_buf_puts(out, S_RST));
+}
 
 static bool state_is_quiet(const char *s) {
     return !s || !*s || !strcmp(s, "ready") || !strcmp(s, "completed") || !strcmp(s, "running") ||
            !strcmp(s, "idle");
+}
+
+static const char *composer_hint(const tui_view_status *status) {
+    if (status->replying)
+        return "Type your answer, or press Esc to close the reply";
+    const tui_pending_card *pending = status->pending;
+    if (pending && pending->active && pending->kind) {
+        if (!strcmp(pending->kind, "input"))
+            return "Type your reply to the agent and press enter...";
+        if (!strcmp(pending->kind, "approval"))
+            return "Press y to approve, a for always, n to deny, or i to inspect";
+    }
+    if (status->agent)
+        return "/main to return to the main session";
+    return status->busy ? "Queue steering message while running..."
+                        : "Ask ah anything, or type / for commands";
 }
 
 bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned cols, unsigned rows,
@@ -118,57 +178,8 @@ bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned c
     }
 
     // 2. Busy strip: one pulsing glyph, stable label, and cancel shortcut.
-    if (show_busy) {
-        const char *hint = "esc to cancel";
-        unsigned hlen = (unsigned)strlen(hint);
-        const char *pulse = now_ms / BUSY_PULSE_MS % 4 < 2 ? S_ACCENT : S_DIM;
-        if (!view_newline(out, &lines) || !view_buf_puts(out, "  ") ||
-            !view_buf_puts(out, pulse) || !view_buf_puts(out, "\xe2\x97\x8c " S_RST S_TEXT))
-            goto fail;
-        unsigned used = 4;
-        if (status->activity && *status->activity) {
-            const char *act = status->activity;
-            size_t vlen = 0;
-            while (act[vlen] && act[vlen] != ' ')
-                ++vlen;
-            if (!view_buf_put(out, act, vlen) || !view_buf_puts(out, S_RST))
-                goto fail;
-            used += (unsigned)vlen;
-            const char *rest = act + vlen;
-            if (*rest) {
-                char extra[24] = "";
-                if (status->active_tools > 1)
-                    snprintf(extra, sizeof(extra), " (+%u)", status->active_tools - 1);
-                unsigned max_rest = width > used + hlen + 8 ? width - used - hlen - 8
-                                    : width > used + 2      ? width - used - 2
-                                                            : 4;
-                if (!view_buf_puts(out, S_TEXT))
-                    goto fail;
-                unsigned ru = 0;
-                if (!view_emit_line(out, rest, strlen(rest), max_rest, &ru) ||
-                    !view_buf_puts(out, S_RST))
-                    goto fail;
-                used += ru;
-                if (extra[0] && used + strlen(extra) + 3 <= width) {
-                    if (!view_buf_puts(out, S_DIM) || !view_buf_puts(out, extra) ||
-                        !view_buf_puts(out, S_RST))
-                        goto fail;
-                    used += (unsigned)strlen(extra);
-                }
-            }
-        } else {
-            const char *verb = plen ? "Streaming" : "Thinking";
-            size_t vlen = strlen(verb);
-            if (!view_buf_put(out, verb, vlen) || !view_buf_puts(out, S_RST))
-                goto fail;
-            used += (unsigned)vlen;
-        }
-        if (used + hlen + 4 <= width) {
-            if (!view_buf_repeat(out, " ", width - used - hlen - 1) ||
-                !view_buf_puts(out, S_FAINT) || !view_buf_puts(out, hint) || !view_buf_puts(out, S_RST))
-                goto fail;
-        }
-    }
+    if (show_busy && !render_busy(out, status, width, &lines, plen != 0, now_ms))
+        goto fail;
 
     // 3. Notice strip
     if (show_notice) {
@@ -245,19 +256,19 @@ bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned c
         if (!view_newline(out, &lines) || !view_buf_puts(out, pcol) || !view_buf_puts(out, "\xe2\x94\x9c\xe2\x94\x80"))
             goto fail;
         if (is_appr && width >= 58) {
-            const char *act_plain = " [y] Approve   [a] Always   [n] Deny   [i] Inspect ";
+            const char *act_plain = " y Approve   a Always   n Deny   i Inspect ";
             unsigned aw = (unsigned)strlen(act_plain);
-            if (!view_buf_puts(out, " " S_BOLD S_TEXT "[y]" S_RST S_TEXT " Approve   " S_ACCENT "[a]"
-                               S_RST S_TEXT " Always   " S_KEY "[n]" S_DIM " Deny   " S_KEY "[i]"
+            if (!view_buf_puts(out, " " S_BOLD S_TEXT "y" S_RST S_TEXT " Approve   " S_KEY "a"
+                               S_RST S_TEXT " Always   " S_KEY "n" S_DIM " Deny   " S_KEY "i"
                                S_DIM " Inspect ") ||
                 !view_buf_puts(out, pcol) || !view_buf_repeat(out, "\xe2\x94\x80", width - 3 - aw) ||
                 !view_buf_puts(out, "\xe2\x94\xa4" S_RST))
                 goto fail;
         } else if (is_appr && width >= 42) {
-            const char *act_plain = " [y] Approve   [a] Always   [n] Deny ";
+            const char *act_plain = " y Approve   a Always   n Deny ";
             unsigned aw = (unsigned)strlen(act_plain);
-            if (!view_buf_puts(out, " " S_BOLD S_TEXT "[y]" S_RST S_TEXT " Approve   " S_ACCENT "[a]"
-                               S_RST S_TEXT " Always   " S_KEY "[n]" S_DIM " Deny ") ||
+            if (!view_buf_puts(out, " " S_BOLD S_TEXT "y" S_RST S_TEXT " Approve   " S_KEY "a"
+                               S_RST S_TEXT " Always   " S_KEY "n" S_DIM " Deny ") ||
                 !view_buf_puts(out, pcol) || !view_buf_repeat(out, "\xe2\x94\x80", width - 3 - aw) ||
                 !view_buf_puts(out, "\xe2\x94\xa4" S_RST))
                 goto fail;
@@ -400,18 +411,7 @@ bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned c
         }
         unsigned used = 0;
         if (empty_draft && i == 0) {
-            const char *ph = status->replying
-                                 ? "Type your answer, or press Esc to return to steering"
-                                 : status->busy
-                                 ? "Queue steering message while running..."
-                                 : (status->pending && status->pending->active &&
-                                    status->pending->kind && !strcmp(status->pending->kind, "input"))
-                                       ? "Type your reply to the agent and press enter..."
-                                       : (status->pending && status->pending->active &&
-                                          status->pending->kind &&
-                                          !strcmp(status->pending->kind, "approval"))
-                                             ? "Press y to approve, a for always, n to deny, or i to inspect"
-                                             : "Ask ah anything, or type / for commands";
+            const char *ph = composer_hint(status);
             if (!view_buf_puts(out, S_FAINT) || !view_emit_line(out, ph, strlen(ph), ew, &used) ||
                 !view_buf_puts(out, S_RST))
                 goto fail;
@@ -446,28 +446,33 @@ bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned c
 
     // 6. Single quiet status line below the pure border: model/mode on left, workspace on right
     if (show_footer) {
-        if (!view_newline(out, &lines) || !view_buf_puts(out, "  "))
+        char context[24];
+        unsigned cw = (unsigned)snprintf(context, sizeof(context), "Ctx %u%% left", status->context_left);
+        unsigned right = width > cw + 1 ? width - cw - 1 : 0;
+        unsigned lw = right > 2 ? 2 : 0;
+        if (!view_newline(out, &lines) || !view_buf_repeat(out, " ", lw))
             goto fail;
-        unsigned lw = 2;
-        const char *model = status->model && *status->model ? status->model : NULL;
+        const char *model = status->agent                     ? status->agent
+                            : status->model && *status->model ? status->model
+                                                              : NULL;
         const char *state =
             !status->busy && !state_is_quiet(status->state) ? status->state : NULL;
-        if (model) {
+        if (model && right > lw + 2) {
             unsigned mw = 0;
             if (!view_buf_puts(out, S_DIM) ||
-                !view_emit_line(out, model, strlen(model), width > lw ? width - lw : 0, &mw) ||
+                !view_emit_line(out, model, strlen(model), right - lw - 2, &mw) ||
                 !view_buf_puts(out, S_RST))
                 goto fail;
             lw += mw;
         }
-        if (state && lw + 4 < width) {
+        if (state && lw + 5 < right) {
             if (lw > 2 && !view_buf_puts(out, "   "))
                 goto fail;
             if (lw > 2)
                 lw += 3;
             unsigned sw = 0;
             if (!view_buf_puts(out, view_status_color(state, status->has_pending, false)) ||
-                !view_emit_line(out, state, strlen(state), width > lw ? width - lw : 0, &sw) ||
+                !view_emit_line(out, state, strlen(state), right - lw - 2, &sw) ||
                 !view_buf_puts(out, S_RST))
                 goto fail;
             lw += sw;
@@ -478,8 +483,8 @@ bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned c
             unsigned rw = (cwd ? view_span_width(cwd, strlen(cwd)) : 0) +
                           (cwd && branch ? 3 : 0) +
                           (branch ? view_span_width(branch, strlen(branch)) : 0);
-            if (lw + rw + 4 <= width) {
-                if (!view_buf_repeat(out, " ", width - lw - rw - 1))
+            if (lw + rw + 4 <= right) {
+                if (!view_buf_repeat(out, " ", right - lw - rw - 2))
                     goto fail;
                 if (cwd && (!view_buf_puts(out, S_DIM) || !view_buf_puts(out, cwd)))
                     goto fail;
@@ -493,8 +498,14 @@ bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned c
                 }
                 if (!view_buf_puts(out, S_RST))
                     goto fail;
+                lw = right - 2;
             }
         }
+        if (!view_buf_repeat(out, " ", right - lw) ||
+            !view_buf_puts(out, status->context_pressure ? S_AMBER : S_DIM) ||
+            !view_emit_line(out, context, cw, width - right, NULL) ||
+            !view_buf_puts(out, S_RST))
+            goto fail;
     }
 
     free(pend_rows);
@@ -512,7 +523,8 @@ fail:
 }
 
 int tui_view_timeout(const tui_view_status *status, uint64_t now_ms) {
-    if (!status || !status->busy)
+    if (!status || !status->busy || (status->picker && status->picker->open) ||
+        (status->auth && status->auth->open))
         return -1;
     return (int)(BUSY_PULSE_MS - now_ms % BUSY_PULSE_MS);
 }

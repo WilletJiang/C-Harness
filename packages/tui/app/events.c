@@ -3,14 +3,12 @@
 #include <string.h>
 
 #define T_RST      "\033[0m"
-#define T_BOLD     "\033[1m"
 #define T_STRONG   "\033[1m"
 #define T_TEXT     ""
 #define T_DIM      "\033[2m"
 #define T_FAINT    "\033[2m"
-#define T_ACCENT   "\033[38;5;208m"
-#define T_AMBER    "\033[38;5;208m"
-#define T_RED      "\033[38;5;167m"
+#define T_ACCENT   "\033[1m"
+#define T_AMBER    "\033[38;5;179m"
 
 static const char *field(yyjson_val *value, const char *key) {
     const char *text = yyjson_get_str(yyjson_obj_get(value, key));
@@ -42,7 +40,7 @@ static tui_tool_entry *tool_upsert(tui_app *app, const char *op_id) {
     return e;
 }
 
-static void single_line_copy(char *dst, size_t cap, const char *src, size_t max_chars) {
+static void single_line_copy(char *dst, size_t cap, const char *src, size_t max_bytes) {
     if (!cap)
         return;
     size_t w = 0;
@@ -50,7 +48,7 @@ static void single_line_copy(char *dst, size_t cap, const char *src, size_t max_
         while (*src && (*src == ' ' || *src == '\t' || *src == '\n' || *src == '\r'))
             ++src;
         bool space = false;
-        for (; *src && w + 1 < cap && w < max_chars; ++src) {
+        for (; *src && w + 1 < cap && w < max_bytes; ++src) {
             unsigned char c = (unsigned char)*src;
             if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
                 if (!space && w) {
@@ -62,30 +60,15 @@ static void single_line_copy(char *dst, size_t cap, const char *src, size_t max_
                 space = false;
             }
         }
+        if (w && ((unsigned char)*src & 0xc0) == 0x80) {
+            do {
+                --w;
+            } while (w && ((unsigned char)dst[w] & 0xc0) == 0x80);
+        }
     }
     while (w && dst[w - 1] == ' ')
         --w;
     dst[w] = 0;
-}
-
-static const char *tool_verb(const char *name) {
-    if (!name || !*name)
-        return "call";
-    if (!strcmp(name, "read_file"))
-        return "read";
-    if (!strcmp(name, "write_file"))
-        return "write";
-    if (!strcmp(name, "apply_changes"))
-        return "edit";
-    if (!strcmp(name, "exec"))
-        return "run";
-    if (!strcmp(name, "web_run"))
-        return "search";
-    if (!strcmp(name, "run_checks"))
-        return "check";
-    if (!strcmp(name, "view_image"))
-        return "view";
-    return name;
 }
 
 static void infer_name_from_args(yyjson_val *val, char name[96]) {
@@ -218,7 +201,7 @@ static void summarize_args_val(yyjson_val *val, char *out, size_t cap, char *sta
         size_t fcount = yyjson_arr_size(files), added = 0, removed = 0;
         const char *first_path = field(yyjson_arr_get_first(files), "path");
         if (fcount == 1 && *first_path)
-            single_line_copy(out, cap, first_path, 96);
+            single_line_copy(out, cap, first_path, cap - 1);
         else if (*first_path)
             snprintf(out, cap, "%s (+%zu files)", first_path, fcount - 1);
         size_t fi, fm, ei, em;
@@ -253,7 +236,7 @@ static void summarize_args_val(yyjson_val *val, char *out, size_t cap, char *sta
     for (size_t i = 0; i < sizeof(priority) / sizeof(*priority); ++i) {
         yyjson_val *v = yyjson_obj_get(val, priority[i]);
         if (yyjson_is_str(v)) {
-            single_line_copy(out, cap, yyjson_get_str(v), 100);
+            single_line_copy(out, cap, yyjson_get_str(v), cap - 1);
             if (out[0])
                 return;
         }
@@ -363,15 +346,7 @@ static void format_pending_args(yyjson_val *args, char *out, size_t cap) {
     }
 }
 
-typedef struct {
-    bool is_error;
-    char metric[128];
-    char tail[3][180];
-    unsigned tail_count;
-    size_t total_lines;
-} tool_receipt_info;
-
-static void collect_tail_lines(const char *src, tool_receipt_info *info) {
+static void collect_tail_lines(const char *src, tui_tool_receipt *info) {
     if (!src || !*src)
         return;
     const char *p = src;
@@ -406,7 +381,7 @@ static void collect_tail_lines(const char *src, tool_receipt_info *info) {
 }
 
 static void summarize_tool_result(const char *name, const char *arg_stats, const char *json,
-                                  tool_receipt_info *info) {
+                                  tui_tool_receipt *info) {
     memset(info, 0, sizeof(*info));
     if (!json || !*json) {
         if (arg_stats && *arg_stats)
@@ -445,6 +420,7 @@ static void summarize_tool_result(const char *name, const char *arg_stats, const
     bool is_edit = name && !strcmp(name, "apply_changes");
     bool is_find = name && !strcmp(name, "find");
     bool is_exec = has_exit || (name && (!strcmp(name, "exec") || !strcmp(name, "run_checks")));
+    info->command = is_exec;
 
     if (info->is_error) {
         if (has_exit)
@@ -540,7 +516,7 @@ static void refresh_active_tool_label(tui_app *app) {
         }
     }
     if (latest) {
-        const char *verb = tool_verb(latest->name);
+        const char *verb = tui_tool_verb(latest->name);
         if (latest->summary[0]) {
             int used = snprintf(app->active_tool, sizeof(app->active_tool), "%-6s", verb);
             if (used >= 0 && (size_t)used + 2 < sizeof(app->active_tool)) {
@@ -554,22 +530,9 @@ static void refresh_active_tool_label(tui_app *app) {
     }
 }
 
-static void print_clipped(const char *s, size_t max_bytes) {
-    if (!s || !*s || !max_bytes)
-        return;
-    size_t len = strlen(s);
-    if (len <= max_bytes) {
-        tui_safe_text(stdout, s, len);
-        return;
-    }
-    size_t cut = max_bytes > 1 ? max_bytes - 1 : 0;
-    while (cut && ((unsigned char)s[cut] & 0xc0) == 0x80)
-        --cut;
-    tui_safe_text(stdout, s, cut);
-    fputs("\xe2\x80\xa6", stdout);
-}
-
 void tui_block_begin(tui_app *app, tui_block_kind kind) {
+    if (kind != TUI_BLOCK_ACTIVITY)
+        tui_activity_flush(app);
     tui_terminal_clear(&app->tty);
     if (app->last_block != TUI_BLOCK_NONE) {
         bool need_gap = kind == TUI_BLOCK_USER || app->last_block != kind;
@@ -579,66 +542,19 @@ void tui_block_begin(tui_app *app, tui_block_kind kind) {
     app->last_block = kind;
 }
 
-static void print_tool_receipt(tui_app *app, const char *name, const char *summary,
-                               const tool_receipt_info *info, const char *badge, bool is_muted) {
-    tui_block_begin(app, TUI_BLOCK_TOOL);
-    unsigned cols = app->cols ? app->cols : 80;
-    const char *verb = tool_verb(name);
-    size_t vlen = strlen(verb);
-    size_t blen = badge ? strlen(badge) : 0;
-    size_t mlen = info->metric[0] ? strlen(info->metric) : 0;
-    size_t verb_col = vlen > 6 ? vlen : 6;
-    size_t budget = cols > verb_col + blen + mlen + 14 ? cols - verb_col - blen - mlen - 14 : 16;
-
-    if (info->is_error)
-        fputs(T_RED "! " T_RST, stdout);
-    else if (is_muted)
-        fputs(T_AMBER "- " T_RST, stdout);
-    else
-        fputs("  ", stdout);
-
-    fputs(info->is_error ? T_RED : T_DIM, stdout);
-    tui_safe_text(stdout, verb, vlen);
-    for (size_t pad = vlen; pad < 6; ++pad)
-        fputc(' ', stdout);
-
-    if (summary && *summary) {
-        fputs(T_RST "  " T_TEXT, stdout);
-        print_clipped(summary, budget);
-    }
-    if (mlen) {
-        fputs(T_RST "   ", stdout);
-        fputs(info->is_error ? T_RED : T_DIM, stdout);
-        tui_safe_text(stdout, info->metric, mlen);
-    }
-    if (blen) {
-        fputs(T_RST "   " T_AMBER, stdout);
-        tui_safe_text(stdout, badge, blen);
-    }
-    fputs(T_RST "\n", stdout);
-
-    if (info->tail_count) {
-        size_t line_budget = cols > 12 ? cols - 12 : 40;
-        if (info->total_lines > info->tail_count)
-            fprintf(stdout, "    " T_FAINT "\xe2\x94\x82 \xe2\x80\xa6 +%zu lines" T_RST "\n",
-                    info->total_lines - info->tail_count);
-        for (unsigned i = 0; i < info->tail_count; ++i) {
-            fputs("    " T_FAINT "\xe2\x94\x82 " T_RST, stdout);
-            fputs(info->is_error ? T_RED : T_DIM, stdout);
-            print_clipped(info->tail[i], line_budget);
-            fputs(T_RST "\n", stdout);
-        }
-    }
-    fflush(stdout);
-}
-
 void tui_print_banner(tui_app *app) {
+    tui_activity_flush(app);
     tui_terminal_clear(&app->tty);
     app->last_block = TUI_BLOCK_NONE;
     fputs("  " T_STRONG "ah" T_RST " " T_FAINT "v" AH_VERSION, stdout);
     if (app->model[0]) {
         fputs(T_RST "   " T_TEXT, stdout);
         tui_safe_text(stdout, app->model, strlen(app->model));
+    }
+    if (app->root_session[0]) {
+        fputs(T_RST "   " T_DIM, stdout);
+        const char *label = tui_viewing_child(app) ? app->agent_name : "Main session";
+        tui_safe_text(stdout, label, strlen(label));
     }
     if (app->cwd[0]) {
         fputs(T_RST "   " T_DIM, stdout);
@@ -682,16 +598,15 @@ static void network_status(tui_app *app, const char *json) {
 
 void tui_observe(void *context, const ah_event *event) {
     tui_app *app = context;
-    bool root = event->session_id && !strcmp(event->session_id, app->session);
+    bool root = event->session_id && !strcmp(event->session_id, app->run_session);
     if (root && type_is(event, "network.state")) {
         network_status(app, event->json);
         return;
     }
-    if (root)
-        tui_stream_observe(app, event);
+    tui_stream_observe(app, event);
     if (event->seq)
         atomic_store(&app->journal_dirty, true);
-    if (event->seq || (root && type_is(event, "model.delta")))
+    if (event->seq || type_is(event, "model.delta"))
         tui_notify(app->wake[1]);
 }
 
@@ -732,7 +647,7 @@ void tui_show_json(tui_app *app, const char *json) {
     yyjson_doc *doc = json ? yyjson_read(json, strlen(json), 0) : NULL;
     char *pretty = doc ? yyjson_write(doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL) : NULL;
     const char *src = pretty ? pretty : (json ? json : "");
-    tui_terminal_clear(&app->tty);
+    tui_block_begin(app, TUI_BLOCK_NOTE);
     const char *p = src;
     while (*p) {
         const char *nl = strchr(p, '\n');
@@ -750,19 +665,25 @@ void tui_show_json(tui_app *app, const char *json) {
     yyjson_doc_free(doc);
 }
 
-static void transcript(tui_app *app, const ah_event *event, bool live) {
+static void transcript(tui_app *app, const ah_event *event, bool live, bool detailed) {
+    if (type_is(event, "model.started")) {
+        tui_activity_flush(app);
+        return;
+    }
     bool response = type_is(event, "model.completed");
     bool input = type_is(event, "input.submitted");
     bool steer = type_is(event, "input.steered");
-    bool question = type_is(event, "input.question_opened");
-    bool answer = type_is(event, "input.question_answered");
+    bool background_question = type_is(event, "input.question_opened");
+    bool question = background_question || type_is(event, "input.requested");
+    bool answer = type_is(event, "input.question_answered") || type_is(event, "input.received");
+    bool decision = type_is(event, "approval.decided");
     bool intent = type_is(event, "tool.intent");
     bool started = type_is(event, "tool.started");
     bool completed = type_is(event, "tool.completed") || type_is(event, "tool.late_result");
     bool denied = type_is(event, "tool.denied");
     bool interrupted = type_is(event, "tool.interrupted");
     bool unknown = type_is(event, "tool.outcome_unknown");
-    if (!response && !input && !steer && !question && !answer && !intent && !started &&
+    if (!response && !input && !steer && !question && !answer && !decision && !intent && !started &&
         !completed && !denied && !interrupted && !unknown)
         return;
     yyjson_doc *doc = event->json ? yyjson_read(event->json, strlen(event->json), 0) : NULL;
@@ -780,14 +701,20 @@ static void transcript(tui_app *app, const ah_event *event, bool live) {
         if (!yyjson_is_true(yyjson_obj_get(root, "duplicate")))
             tui_line(app, "> ", field(root, "text"));
     } else if (question) {
-        tui_line(app, "? ", field(yyjson_obj_get(root, "arguments"), "question"));
-        if (live) {
+        const char *text =
+            field(background_question ? yyjson_obj_get(root, "arguments") : root, "question");
+        if (*text)
+            tui_line(app, "? ", text);
+        if (live && background_question) {
             app->status.notice_error = false;
             snprintf(app->notice, sizeof(app->notice), "Question available. Use /pending to reply.");
         }
     } else if (answer) {
         const char *text = yyjson_get_str(root);
         tui_line(app, "> ", text ? text : event->json);
+    } else if (decision) {
+        bool allow = yyjson_is_true(yyjson_obj_get(root, "allow"));
+        tui_line(app, allow ? "" : "! ", allow ? "Approved" : "Denied");
     } else if (intent) {
         tui_tool_entry *e = tool_upsert(app, event->operation_id);
         const char *tname = field(root, "name");
@@ -821,13 +748,13 @@ static void transcript(tui_app *app, const ah_event *event, bool live) {
             snprintf(badge, sizeof(badge), "interrupted");
         else if (unknown)
             snprintf(badge, sizeof(badge), "unknown");
-        tool_receipt_info info = {0};
+        tui_tool_receipt info = {0};
         if (completed)
             summarize_tool_result(tname, e ? e->stats : NULL, event->json, &info);
         // Hide internal flow wrapper unless it failed
         if (strcmp(tname, "flow") || info.is_error || denied || interrupted || unknown)
-            print_tool_receipt(app, tname, e ? e->summary : "", &info, badge,
-                               denied || interrupted || unknown);
+            tui_present_tool(app, tname, e ? e->summary : "", &info, badge, detailed,
+                             type_is(event, "tool.completed"));
         if (e) {
             e->active = false;
             refresh_active_tool_label(app);
@@ -839,50 +766,56 @@ static void transcript(tui_app *app, const ah_event *event, bool live) {
 }
 
 static void history(void *context, const ah_event *event) {
-    transcript(context, event, false);
+    transcript(context, event, false, false);
+}
+
+static void detailed_history(void *context, const ah_event *event) {
+    transcript(context, event, false, true);
 }
 
 static void journal(void *context, const ah_event *event) {
     tui_app *app = context;
-    bool root = event->session_id && !strcmp(event->session_id, app->session);
-    if (root) {
+    bool selected = event->session_id && !strcmp(event->session_id, app->session);
+    if (selected) {
+        app->refresh_snapshot = true;
+        if (type_is(event, "approval.requested") || type_is(event, "input.requested") ||
+            type_is(event, "input.question_opened"))
+            tui_activity_flush(app);
         if (type_is(event, "model.started"))
             app->stream_active = event->seq;
-        else if (type_is(event, "model.interrupted"))
-            tui_stream_abort(app, "Response interrupted by steering");
-        transcript(app, event, true);
-    }
-    if (event->session_id && event->operation_id &&
-        (type_is(event, "approval.requested") || type_is(event, "input.requested"))) {
-        snprintf(app->pending_session, sizeof(app->pending_session), "%s", event->session_id);
-        snprintf(app->operation, sizeof(app->operation), "%s", event->operation_id);
-        const char *kind = type_is(event, "approval.requested") ? "approval" : "input";
-        snprintf(app->pending_status, sizeof(app->pending_status), "%s", kind);
-        app->pending_background = false;
-        tui_tool_entry *e = tool_find(app, event->operation_id);
-        snprintf(app->pending_tool, sizeof(app->pending_tool), "%s",
-                 e && e->name[0] ? e->name : kind);
-        if (event->json) {
-            yyjson_doc *pdoc = yyjson_read(event->json, strlen(event->json), 0);
-            yyjson_val *proot = yyjson_doc_get_root(pdoc);
-            if (!strcmp(kind, "input")) {
-                const char *q = field(proot, "question");
-                if (*q)
-                    snprintf(app->pending_summary, sizeof(app->pending_summary), "%s", q);
-                else
-                    format_pending_args(proot, app->pending_summary, sizeof(app->pending_summary));
-            } else {
-                format_pending_args(proot, app->pending_summary, sizeof(app->pending_summary));
-            }
-            yyjson_doc_free(pdoc);
-        }
+        else if (tui_stream_end(event) && !type_is(event, "model.completed"))
+            tui_stream_abort(app, "Response interrupted");
+        transcript(app, event, true, false);
+        if (type_is(event, "input.rejected"))
+            tui_line(app, "! ", "steering rejected");
+        else if (type_is(event, "input.reply_rejected"))
+            tui_line(app, "! ", "That question no longer accepts this answer");
+        else if (type_is(event, "approval.rejected"))
+            tui_line(app, "! ", "That approval is no longer pending");
+    } else if (event->session_id && app->running && !tui_viewing_child(app) &&
+               (type_is(event, "approval.requested") || type_is(event, "input.requested") ||
+                type_is(event, "input.question_opened")) &&
+               !app->operation[0]) {
         app->status.notice_error = false;
-        app->notice[0] = 0; // Inline pending card renders this cleanly above the composer
+        snprintf(app->notice, sizeof(app->notice), "Subagent needs attention. Open /agents.");
     }
-    if (root && type_is(event, "input.rejected"))
-        tui_line(app, "! ", "steering rejected");
-    else if (root && type_is(event, "input.reply_rejected"))
-        tui_line(app, "! ", "That question no longer accepts this answer");
+    if (event->operation_id && !strcmp(app->queued_operation, event->operation_id) &&
+        (type_is(event, "approval.decided") || type_is(event, "approval.rejected") ||
+         type_is(event, "input.received") || type_is(event, "input.question_answered") ||
+         type_is(event, "input.reply_rejected")))
+        app->queued_operation[0] = 0;
+    if (app->pick_kind == TUI_PICK_AGENTS)
+        app->refresh_agents = true;
+    if (tui_stream_end(event) || type_is(event, "model.started"))
+        tui_stream_prune(app, event->seq);
+}
+
+yyjson_val *tui_pending_value(yyjson_val *snapshot) {
+    yyjson_val *pending = yyjson_obj_get(snapshot, "pending");
+    const char *status = field(pending, "status");
+    if (!strcmp(status, "approval") || !strcmp(status, "input") || !strcmp(status, "unknown"))
+        return pending;
+    return yyjson_obj_get(snapshot, "question");
 }
 
 ah_code tui_snapshot(tui_app *app, const char *session, bool set_cursor, ah_error *error) {
@@ -898,20 +831,26 @@ ah_code tui_snapshot(tui_app *app, const char *session, bool set_cursor, ah_erro
         snprintf(error->message, sizeof(error->message), "Cannot decode session snapshot");
         return AH_IO;
     }
-    if (!strcmp(session, app->session)) {
-        snprintf(app->state, sizeof(app->state), "%s", field(root, "state"));
-        const char *mdl = field(root, "model");
-        if (*mdl)
-            snprintf(app->model, sizeof(app->model), "%s", mdl);
-        app->turn = (unsigned)yyjson_get_uint(yyjson_obj_get(root, "turn"));
-    }
+    snprintf(app->state, sizeof(app->state), "%s", field(root, "state"));
+    snprintf(app->root_session, sizeof(app->root_session), "%s", field(root, "agent_root"));
+    snprintf(app->agent_name, sizeof(app->agent_name), "%s", field(root, "agent_name"));
+    const char *mdl = field(root, "model");
+    if (*mdl)
+        snprintf(app->model, sizeof(app->model), "%s", mdl);
+    app->turn = (unsigned)yyjson_get_uint(yyjson_obj_get(root, "turn"));
+    app->context_bytes = yyjson_get_uint(yyjson_obj_get(root, "context_bytes"));
+    yyjson_val *context_tokens = yyjson_obj_get(root, "context_tokens");
+    app->context_reported = yyjson_is_uint(context_tokens);
+    app->context_tokens = yyjson_get_uint(context_tokens);
     if (set_cursor)
         app->cursor = yyjson_get_uint(yyjson_obj_get(root, "cursor"));
-    yyjson_val *pending = yyjson_obj_get(root, "pending");
+    yyjson_val *pending = tui_pending_value(root);
     const char *status = field(pending, "status");
+    const char *operation = field(pending, "operation_id");
+    if (app->reply_operation[0] && strcmp(app->reply_operation, operation))
+        app->reply_operation[0] = 0;
     if (!strcmp(status, "approval") || !strcmp(status, "input")) {
-        snprintf(app->pending_session, sizeof(app->pending_session), "%s", session);
-        snprintf(app->operation, sizeof(app->operation), "%s", field(pending, "operation_id"));
+        snprintf(app->operation, sizeof(app->operation), "%s", operation);
         snprintf(app->pending_status, sizeof(app->pending_status), "%s", status);
         app->pending_background = yyjson_is_true(yyjson_obj_get(pending, "background"));
         app->pending_ask = !strcmp(status, "input") &&
@@ -923,22 +862,22 @@ ah_code tui_snapshot(tui_app *app, const char *session, bool set_cursor, ah_erro
             snprintf(app->pending_summary, sizeof(app->pending_summary), "%s", question);
         else
             format_pending_args(args, app->pending_summary, sizeof(app->pending_summary));
-        app->status.notice_error = false;
-        app->notice[0] = 0;
-    } else if (!strcmp(session, app->pending_session)) {
+    } else {
         app->pending_ask = false;
         app->pending_background = false;
-        app->operation[0] = app->pending_status[0] = app->pending_session[0] = 0;
+        app->operation[0] = app->pending_status[0] = 0;
         app->pending_tool[0] = app->pending_summary[0] = 0;
     }
     yyjson_doc_free(doc);
     return AH_OK;
 }
 
-ah_code tui_history_page(tui_app *app, uint64_t boundary, ah_error *error) {
+ah_code tui_history_page(tui_app *app, uint64_t boundary, bool detailed, ah_error *error) {
+    tui_activity_flush(app);
     uint64_t first = 0;
     ah_code code = ah_reader_recent_events(app->reader, app->session, boundary, HISTORY_PAGE,
-                                           history, app, &first, error);
+                                          detailed ? detailed_history : history, app, &first, error);
+    tui_activity_flush(app);
     if (code == AH_OK)
         app->history = first;
     return code;
@@ -949,7 +888,7 @@ void tui_restore_history(tui_app *app) {
         return;
     app->restore_history = false;
     ah_error error = {0};
-    ah_code code = tui_history_page(app, app->cursor + 1, &error);
+    ah_code code = tui_history_page(app, app->cursor + 1, false, &error);
     if (code != AH_OK)
         tui_show_error(app, code, &error);
 }
@@ -972,4 +911,13 @@ void tui_refresh(tui_app *app) {
     } else if (code == AH_OK) {
         app->cursor = last;
     }
+    if (app->refresh_snapshot) {
+        code = tui_snapshot(app, app->session, false, &error);
+        app->refresh_snapshot = code == AH_BUSY;
+        app->refresh_events |= app->refresh_snapshot;
+        if (code != AH_OK && code != AH_BUSY)
+            tui_show_error(app, code, &error);
+    }
+    tui_refresh_agents_picker(app);
+    app->refresh_events |= app->refresh_agents;
 }

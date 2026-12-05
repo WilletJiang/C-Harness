@@ -1,4 +1,5 @@
 #include "core.h"
+#include "../agents/agents_internal.h"
 #include "ah/observe.h"
 #include <limits.h>
 #include <sys/stat.h>
@@ -114,16 +115,48 @@ ah_code ah_reader_sessions_json(ah_reader *reader, char **json, ah_error *error)
     return code;
 }
 
-static ah_code snapshot_cursor(ah_reader *reader, char **json, ah_error *error) {
+static ah_code snapshot_metadata(ah_reader *reader, const char *sid, char **json, ah_error *error) {
     sqlite3_stmt *row = NULL;
-    ah_code code =
-        core_prepare(&reader->view, "SELECT COALESCE(MAX(seq),0) FROM events", &row, error);
-    uint64_t cursor = 0;
+    ah_code code = core_prepare(
+        &reader->view,
+        "WITH active AS (SELECT json FROM items WHERE session_id=?1 AND active=1), "
+        "latest AS (SELECT type,json FROM events WHERE session_id=?1 AND type IN "
+        "('model.started','model.completed','context.archived','context.compacted',"
+        "'context.native_compacted','input.submitted','input.steered','input.received',"
+        "'input.question_answered','tool.completed','tool.resolved','tool.late_result') "
+        "ORDER BY seq DESC LIMIT 1) "
+        "SELECT (SELECT COALESCE(MAX(seq),0) FROM events), "
+        "length(CAST(s.instructions AS BLOB))+length(CAST(s.summary AS BLOB)) "
+        "+(SELECT COALESCE(SUM(length(CAST(json AS BLOB))+1),0) FROM active) "
+        "+COALESCE((SELECT length(CAST(c.summary AS BLOB)) FROM context_checkpoint_refs r "
+        "JOIN context_checkpoints c ON c.id=r.checkpoint_id WHERE r.session_id=?1 "
+        "ORDER BY c.rowid DESC LIMIT 1),0) "
+        "+(SELECT COALESCE(SUM(((length(a.data)+2)/3)*4+length(a.mime)+13),0) "
+        "FROM artifact_refs r JOIN artifacts a ON a.id=r.artifact_id "
+        "JOIN active i JOIN json_each(i.json,CASE WHEN json_extract(i.json,'$.type')="
+        "'function_call_output' THEN '$.output' ELSE '$.content' END) p "
+        "ON a.id=CASE WHEN p.type='object' THEN json_extract(p.value,'$.artifact_id') END "
+        "WHERE r.session_id=?1), "
+        "(SELECT json_extract(json,'$.usage.input_tokens')+json_extract(json,'$.usage.output_tokens') "
+        "FROM latest WHERE type='model.completed' "
+        "AND json_type(json,'$.usage.input_tokens')='integer' "
+        "AND json_type(json,'$.usage.output_tokens')='integer' "
+        "AND json_extract(json,'$.usage.input_tokens') BETWEEN 0 AND 4294967295 "
+        "AND json_extract(json,'$.usage.output_tokens') BETWEEN 0 AND 4294967295) "
+        "FROM sessions s WHERE s.id=?1",
+        &row, error);
+    uint64_t cursor = 0, context_bytes = 0, context_tokens = 0;
+    bool reported = false;
     if (code == AH_OK) {
-        if (sqlite3_step(row) == SQLITE_ROW)
+        sqlite3_bind_text(row, 1, sid, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(row) == SQLITE_ROW) {
             cursor = (uint64_t)sqlite3_column_int64(row, 0);
-        else
-            code = reader_error(reader, error, "cannot read snapshot cursor");
+            context_bytes = (uint64_t)sqlite3_column_int64(row, 1);
+            reported = sqlite3_column_type(row, 2) != SQLITE_NULL;
+            context_tokens = (uint64_t)sqlite3_column_int64(row, 2);
+        } else {
+            code = reader_error(reader, error, "cannot read session snapshot metadata");
+        }
     }
     sqlite3_finalize(row);
     if (code != AH_OK)
@@ -133,17 +166,21 @@ static ah_code snapshot_cursor(ah_reader *reader, char **json, ah_error *error) 
     yyjson_doc_free(source);
     if (!out)
         return ah_fail(error, AH_IO, "cannot copy session snapshot");
-    bool added = yyjson_mut_obj_add_uint(out, yyjson_mut_doc_get_root(out), "cursor", cursor);
+    yyjson_mut_val *root = yyjson_mut_doc_get_root(out);
+    bool added = yyjson_mut_obj_add_uint(out, root, "cursor", cursor) &&
+                 yyjson_mut_obj_add_uint(out, root, "context_bytes", context_bytes) &&
+                 (!reported || yyjson_mut_obj_add_uint(out, root, "context_tokens", context_tokens));
     char *encoded = added ? yyjson_mut_write(out, 0, NULL) : NULL;
     yyjson_mut_doc_free(out);
     if (!encoded)
-        return ah_fail(error, AH_IO, "cannot encode session snapshot cursor");
+        return ah_fail(error, AH_IO, "cannot encode session snapshot metadata");
     free(*json);
     *json = encoded;
     return AH_OK;
 }
 
-ah_code ah_reader_session_json(ah_reader *reader, const char *sid, char **json, ah_error *error) {
+static ah_code read_snapshot(ah_reader *reader, const char *sid, char **json, bool agents,
+                             ah_error *error) {
     if (json)
         *json = NULL;
     ah_code code = reader_guard(reader, error);
@@ -153,9 +190,10 @@ ah_code ah_reader_session_json(ah_reader *reader, const char *sid, char **json, 
         return ah_fail(error, AH_INVALID, "session and JSON output required");
     code = core_sql(&reader->view, "BEGIN", error);
     if (code == AH_OK)
-        code = ah_session_json(&reader->view, sid, json, error);
-    if (code == AH_OK)
-        code = snapshot_cursor(reader, json, error);
+        code = agents ? agents_list(&reader->view, sid, json, error)
+                      : ah_session_json(&reader->view, sid, json, error);
+    if (code == AH_OK && !agents)
+        code = snapshot_metadata(reader, sid, json, error);
     if (code == AH_OK)
         code = core_sql(&reader->view, "COMMIT", error);
     if (code != AH_OK) {
@@ -167,6 +205,14 @@ ah_code ah_reader_session_json(ah_reader *reader, const char *sid, char **json, 
         *json = NULL;
     }
     return code;
+}
+
+ah_code ah_reader_session_json(ah_reader *reader, const char *sid, char **json, ah_error *error) {
+    return read_snapshot(reader, sid, json, false, error);
+}
+
+ah_code ah_reader_agents_json(ah_reader *reader, const char *sid, char **json, ah_error *error) {
+    return read_snapshot(reader, sid, json, true, error);
 }
 
 static ah_code copy_event(sqlite3_stmt *row, reader_event *out, size_t *remaining,

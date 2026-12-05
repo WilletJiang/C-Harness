@@ -250,7 +250,7 @@ int main(int argc, char **argv) {
         extensions.enable_skills = true;
         extensions.enable_mcp = true;
         extensions.enable_plugins = true;
-        policies.automatic_context = true;
+        cli_policy_tui_defaults(&policies);
     }
 #endif
     if ((exec_enabled || workflows || policies.coordinate_writes) && !workspace) {
@@ -329,6 +329,8 @@ int main(int argc, char **argv) {
     }
     if (policies.context_bytes)
         config.max_context_bytes = policies.context_bytes;
+    cli.context_limit = config.max_context_bytes;
+    cli.context_policy = policies.context;
     config.max_parallel_tools = parallel;
     config.max_model_tool_bytes = model_tool_bytes;
     config.provider = ah_responses_provider(responses);

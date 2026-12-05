@@ -18,11 +18,7 @@ ah_code agents_execute(ah_engine *, core_session *, core_operation *, ah_error *
 ah_code agents_drain(ah_engine *, core_session *, bool *changed, ah_error *);
 ah_code agents_notify(ah_engine *, const core_session *, ah_error *);
 ah_code agents_run(ah_engine *, const char *, ah_error *);
-/* Owner-serialized durable tree budgets; charge runs inside the caller's intent
- * transaction. Existing optional task budgets additionally apply to the root. */
-ah_code agents_allow(ah_engine *, const char *, bool model, unsigned count, unsigned *remaining,
-                     ah_error *);
-ah_code agents_charge(ah_engine *, const char *, bool model, unsigned count, ah_error *);
+ah_code agents_count_calls(ah_engine *, const char *, bool model, unsigned count, ah_error *);
 /* These primitives run inside an existing transaction; public wrappers guard
  * owner access and commit. The scheduler never calls public wrappers. */
 ah_code agents_queue(ah_engine *, const char *, const char *, const char *, const char *, bool,

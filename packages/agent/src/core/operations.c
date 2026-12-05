@@ -263,14 +263,11 @@ static ah_code deny_operation(ah_engine *e, const char *sid, core_operation *op,
     return core_receipt(e, sid, op, denied, true, "tool.denied", error);
 }
 
-ah_code ah_decide(ah_engine *e, const char *sid, const char *id, bool allow, ah_error *err) {
-    ah_code rc = core_guard(e, err);
-    if (rc != AH_OK)
-        return rc;
+ah_code core_decide(ah_engine *e, const char *sid, const char *id, bool allow, ah_error *err) {
     if (!sid || !id)
         return ah_fail(err, AH_INVALID, "session and operation required");
     core_operation op;
-    rc = core_get_operation(e, sid, id, &op, err);
+    ah_code rc = core_get_operation(e, sid, id, &op, err);
     if (rc != AH_OK)
         return ah_fail(err, rc, "operation unavailable");
     if (op.decision >= 0) {
@@ -284,7 +281,8 @@ ah_code ah_decide(ah_engine *e, const char *sid, const char *id, bool allow, ah_
         core_operation_free(&op);
         return ah_fail(err, AH_INVALID, "operation is not awaiting approval");
     }
-    atomic_store_explicit(&e->cancelled, false, memory_order_relaxed);
+    if (!e->running)
+        atomic_store_explicit(&e->cancelled, false, memory_order_relaxed);
     uint64_t after = 0;
     rc = core_begin(e, &after, err);
     sqlite3_stmt *s = NULL;
@@ -312,18 +310,22 @@ ah_code ah_decide(ah_engine *e, const char *sid, const char *id, bool allow, ah_
     core_operation_free(&op);
     return rc;
 }
+
+ah_code ah_decide(ah_engine *e, const char *sid, const char *id, bool allow, ah_error *err) {
+    ah_code rc = core_guard(e, err);
+    return rc == AH_OK ? core_decide(e, sid, id, allow, err) : rc;
+}
+
 static ah_code provide_result(ah_engine *e, const char *sid, const char *id, const char *json,
                               bool is_error, bool resolve, ah_error *err) {
-    ah_code rc = core_guard(e, err);
-    if (rc != AH_OK)
-        return rc;
     if (!sid || !id || !json || strlen(json) > e->config.max_output_bytes || !ah_json_valid(json))
         return ah_fail(err, AH_INVALID, "bounded valid JSON result required");
+    ah_code rc;
     if (!resolve) {
         bool added = false;
         rc = core_answer_question(e, sid, id, json, &added, err);
         if (rc != AH_NOT_FOUND) {
-            if (rc == AH_OK && added)
+            if (rc == AH_OK && added && !e->running)
                 atomic_store_explicit(&e->cancelled, false, memory_order_relaxed);
             return rc;
         }
@@ -343,7 +345,8 @@ static ah_code provide_result(ah_engine *e, const char *sid, const char *id, con
         return ah_fail(err, AH_INVALID, "operation is not waiting for this result");
     }
     op.result_format = AH_TOOL_RESULT_JSON;
-    atomic_store_explicit(&e->cancelled, false, memory_order_relaxed);
+    if (!e->running)
+        atomic_store_explicit(&e->cancelled, false, memory_order_relaxed);
     uint64_t after = 0;
     rc = core_begin(e, &after, err);
     if (rc == AH_OK)
@@ -375,10 +378,15 @@ static ah_code provide_result(ah_engine *e, const char *sid, const char *id, con
     core_operation_free(&op);
     return rc;
 }
-ah_code ah_reply(ah_engine *e, const char *sid, const char *op, const char *json, ah_error *err) {
+ah_code core_reply(ah_engine *e, const char *sid, const char *op, const char *json, ah_error *err) {
     return provide_result(e, sid, op, json, false, false, err);
+}
+ah_code ah_reply(ah_engine *e, const char *sid, const char *op, const char *json, ah_error *err) {
+    ah_code rc = core_guard(e, err);
+    return rc == AH_OK ? core_reply(e, sid, op, json, err) : rc;
 }
 ah_code ah_resolve(ah_engine *e, const char *sid, const char *op, const char *json, bool is_error,
                    ah_error *err) {
-    return provide_result(e, sid, op, json, is_error, true, err);
+    ah_code rc = core_guard(e, err);
+    return rc == AH_OK ? provide_result(e, sid, op, json, is_error, true, err) : rc;
 }
