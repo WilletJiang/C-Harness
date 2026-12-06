@@ -179,7 +179,7 @@ ah_code core_jobs_start(ah_engine *e, core_session *session, core_operation *ope
     if (job) {
         job->session = ah_strdup(session->id);
         job->operation = ah_strdup(operation->id);
-        job->arguments = ah_strdup(operation->arguments);
+        job->arguments = ah_strdup(call->arguments_json);
         job->checkpoint = call->checkpoint_json ? ah_strdup(call->checkpoint_json) : NULL;
         job->wake = call->wake_json ? ah_strdup(call->wake_json) : NULL;
     }

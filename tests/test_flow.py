@@ -18,7 +18,7 @@ requests = []
 script = """
 const found = await tools.find({path: ".", glob: "*.txt", query: "before"});
 await Promise.all(found.results.map(row => tools.apply_changes({files: [{
-  path: row.path, base_revision: row.revision,
+  path: row.path, base_snapshot: found.snapshot_ref,
   edits: [{old_text: "before", new_text: "after"}]
 }]})));
 const result = await tools.test({});
@@ -47,7 +47,7 @@ class Service(BaseHTTPRequestHandler):
                         "files": [
                             {
                                 "path": r["path"],
-                                "base_revision": r["revision"],
+                                "base_snapshot": result["result"]["snapshot_ref"],
                                 "edits": [{"old_text": "before", "new_text": "after"}],
                             }
                             for r in rows
@@ -162,7 +162,7 @@ def exercise(endpoint, scenario):
                 "after\n" if scenario in {"collision", "alias"} and index else "before\n"
             )
             if scenario == "stale" and path == "b.txt":
-                (ws / path).write_text("changed outside the harness\n")
+                (ws / path).write_text("before\nchanged outside the harness\n")
             decision = "deny" if scenario == "denied" and index else "approve"
             invoke(decision, "--session", sid, "--operation", pending["operation_id"])
             state = invoke("run", "--session", sid)
@@ -201,10 +201,12 @@ def exercise(endpoint, scenario):
                 len(starts) == 2
                 and min(i for i, (t, _) in enumerate(events) if t == "tool.completed") < starts[1]
             )
+        if scenario == "stale":
+            assert json.loads(edits[1][3])["conflict"]["kind"] == "stale_file", edits[1]
         if conflict:
             assert rows[0][2] and all(row[0] != "test" for row in rows)
             assert (ws / "b.txt").read_text() == (
-                "changed outside the harness\n" if scenario == "stale" else "before\n"
+                "before\nchanged outside the harness\n" if scenario == "stale" else "before\n"
             )
             assert not (ws / "runs").exists()
         else:

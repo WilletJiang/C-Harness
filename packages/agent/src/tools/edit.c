@@ -1,7 +1,7 @@
 #include "local_internal.h"
 
 typedef struct {
-    size_t position, old_size, new_size;
+    size_t position, old_size, new_size, index;
     const char *text;
 } hunk;
 static int order_hunks(const void *a, const void *b) {
@@ -13,7 +13,7 @@ static int order_hunks(const void *a, const void *b) {
  * Fall back to libc for common anchors or long needles where verifying every
  * candidate could compare more bytes than the entire file. */
 static const char *unique_match(const ah_edit_text *source, const char *needle, size_t length,
-                                const unsigned *frequency) {
+                                const unsigned *frequency, bool *ambiguous) {
     if (length > source->length)
         return NULL;
     if (frequency) {
@@ -30,8 +30,10 @@ static const char *unique_match(const ah_edit_text *source, const char *needle, 
             const char *found = NULL, *hit;
             while ((hit = memchr(cursor, (unsigned char)needle[anchor], (size_t)(end - cursor)))) {
                 if (!memcmp(hit - anchor, needle, length)) {
-                    if (found)
+                    if (found) {
+                        *ambiguous = true;
                         return NULL;
+                    }
                     found = hit - anchor;
                 }
                 cursor = hit + 1;
@@ -40,11 +42,12 @@ static const char *unique_match(const ah_edit_text *source, const char *needle, 
         }
     }
     const char *found = strstr(source->text, needle);
-    return found && !strstr(found + 1, needle) ? found : NULL;
+    *ambiguous = found && strstr(found + 1, needle);
+    return *ambiguous ? NULL : found;
 }
 
 ah_code ah_local_edit(const ah_edit_text *source, yyjson_val *edits, const ah_tool_call *call,
-                      ah_edit_text *edited, const char **conflict, ah_error *error) {
+                      ah_edit_text *edited, ah_edit_conflict *conflict, ah_error *error) {
     hunk hunks[64];
     size_t i, n, removed = 0, added = 0;
     yyjson_val *item;
@@ -66,17 +69,24 @@ ah_code ah_local_edit(const ah_edit_text *source, yyjson_val *edits, const ah_to
             return ah_fail(error, AH_LIMIT, "Edit text exceeds 1 MiB");
         if (memchr(needle, 0, a) || memchr(text, 0, b))
             return ah_fail(error, AH_INVALID, "NUL in edit");
-        const char *match = unique_match(source, needle, a, use_frequency ? frequency : NULL);
+        bool ambiguous = false;
+        const char *match = unique_match(source, needle, a, use_frequency ? frequency : NULL,
+                                         &ambiguous);
         if (!match) {
-            *conflict = "Every old_text must match exactly once in the base file";
+            *conflict = (ah_edit_conflict){
+                .kind = ambiguous ? "ambiguous_anchor" : "missing_anchor",
+                .message = ambiguous ? "old_text matched multiple times; add context"
+                                     : "old_text matched zero times; read the intended lines again",
+                .edit = i + 1};
             return AH_INVALID;
         }
-        hunks[i] = (hunk){(size_t)(match - source->text), a, b, text};
+        hunks[i] = (hunk){(size_t)(match - source->text), a, b, i + 1, text};
     }
     qsort(hunks, n, sizeof(hunks[0]), order_hunks);
     for (i = 0; i < n; i++) {
         if (i && hunks[i].position < hunks[i - 1].position + hunks[i - 1].old_size) {
-            *conflict = "Edit hunks overlap";
+            *conflict = (ah_edit_conflict){"overlapping_edits", "Edit hunks overlap",
+                                           hunks[i].index, hunks[i - 1].index};
             return AH_INVALID;
         }
         removed += hunks[i].old_size;

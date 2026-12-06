@@ -110,14 +110,16 @@ def main():
         try:
             with terminal(binary, root, server, "--model", "fixture") as master:
                 submit(master, "List files", b"waiting_approval")
-                compact = submit(master, "/approve", b"Turn finished.")
-                assert b"lines of output" in compact and b"existing.txt" not in compact
+                compact = submit(master, "/approve", b"Ask ah anything")
+                assert b"Turn finished." in compact and b"existing.txt" not in compact
+                assert "run · 1".encode() in compact and b"lines of output" in compact
                 detail = submit(master, "/history latest", b"existing.txt")
                 assert b"exit 0" in detail
                 if b"Turn finished." not in detail:
                     receive(master, b"Turn finished.")
                 submit(master, "Print a diagnostic", b"waiting_approval")
-                failed = submit(master, "/approve", b"Turn finished.")
+                failed = submit(master, "/approve", b"Ask ah anything")
+                assert "run · 1".encode() in failed
                 assert b"exit 7" in failed and b"fixture diagnostic\x1b" in failed
                 submit(master, "default", b"waiting_approval")
                 submit(master, "/deny", b"Turn finished.")

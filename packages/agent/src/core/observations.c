@@ -1,7 +1,8 @@
 #include "core.h"
 #include "../tools/local_internal.h"
 
-static char *observation_reference(const char *id, yyjson_val *result, bool search) {
+static char *observation_reference(const char *id, yyjson_val *result, bool search,
+                                   uint64_t snapshot) {
     static const char *const page[] = {
         "snapshot",    "next_offset",    "truncated", "scan_truncated",
         "total_files", "total_excerpts", NULL};
@@ -17,6 +18,8 @@ static char *observation_reference(const char *id, yyjson_val *result, bool sear
     yyjson_mut_obj_add_bool(doc, ref, "reused", true);
     yyjson_mut_obj_add_str(doc, ref, "retrieval_tool", "read_result");
     yyjson_mut_obj_add_strcpy(doc, ref, "operation_id", id);
+    if (snapshot && yyjson_obj_get(result, "snapshot_ref"))
+        yyjson_mut_obj_add_uint(doc, ref, "snapshot_ref", snapshot);
     for (const char *const *field = search ? page : file; *field; field++) {
         yyjson_val *value = yyjson_obj_get(result, *field);
         if (value)
@@ -32,10 +35,11 @@ static char *observation_reference(const char *id, yyjson_val *result, bool sear
 char *core_observation_view(ah_engine *e, const char *sid, const core_operation *op,
                             const char *json, bool is_error, char digest[65], ah_error *error) {
     digest[0] = 0;
-    char *view = core_result_view(e, op->id, json, is_error);
+    core_tool *tool = core_find_tool(e, op->name);
     bool file = !strcmp(op->name, "read_file");
-    core_tool *tool = !strcmp(op->name, "find") ? core_find_tool(e, op->name) : NULL;
     bool search = tool && tool->tool.execute == ah_local_find;
+    bool edit_source = search || (tool && tool->tool.execute == ah_local_read_file);
+    char *view = core_result_view(e, op->id, json, is_error, edit_source ? op->seq : 0);
     bool extension = !strcmp(op->name, "discover") || !strcmp(op->name, "mcp");
     if (!view || is_error || (!file && !search && !extension))
         return view;
@@ -57,7 +61,8 @@ char *core_observation_view(ah_engine *e, const char *sid, const core_operation 
         sqlite3_stmt *s = NULL;
         ah_code code = core_prepare(
             e,
-            "SELECT o.operation_id FROM observations o JOIN items i ON i.seq=o.item_seq "
+            "SELECT o.operation_id,p.seq FROM observations o JOIN items i ON i.seq=o.item_seq "
+            "JOIN operations p ON p.id=o.operation_id "
             "WHERE o.session_id=? AND o.digest=? AND i.active=1 ORDER BY i.seq LIMIT 1",
             &s, error);
         if (code == AH_OK) {
@@ -66,7 +71,8 @@ char *core_observation_view(ah_engine *e, const char *sid, const core_operation 
             int step = sqlite3_step(s);
             if (step == SQLITE_ROW) {
                 const char *id = (const char *)sqlite3_column_text(s, 0);
-                char *reused = observation_reference(id, result, search);
+                uint64_t snapshot = (uint64_t)sqlite3_column_int64(s, 1);
+                char *reused = observation_reference(id, result, search, snapshot);
                 if (reused && strlen(reused) < strlen(view)) {
                     uint64_t now = ah_now_us();
                     core_metric(e, sid, op->id, "read.reused", now, now, strlen(view), 1, AH_OK);

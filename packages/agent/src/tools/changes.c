@@ -5,6 +5,7 @@ const char ah_apply_schema[] =
     "\"maxItems\":16,"
     "\"items\":{\"type\":\"object\",\"properties\":{"
     "\"path\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096},"
+    "\"base_snapshot\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9007199254740991},"
     "\"base_revision\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64},"
     "\"edits\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\","
     "\"properties\":{\"old_text\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1048576},"
@@ -24,7 +25,7 @@ typedef struct {
     size_t old_size;
     bool changed;
 } change;
-static void conflict_receipt(const change *c, const ah_edit_text *source, const char *message,
+static void conflict_receipt(const change *c, const ah_edit_text *source, ah_edit_conflict conflict,
                              const ah_tool_call *call, ah_tool_result *result, ah_error *error) {
     yyjson_mut_doc *doc = ah_mut_doc_new();
     yyjson_mut_val *out = yyjson_mut_obj(doc);
@@ -40,7 +41,13 @@ static void conflict_receipt(const change *c, const ah_edit_text *source, const 
     yyjson_mut_obj_add_bool(doc, out, "ok", false);
     yyjson_mut_obj_add_str(doc, out, "error", "conflict");
     yyjson_mut_obj_add_strcpy(doc, out, "path", c->path);
-    yyjson_mut_obj_add_strcpy(doc, out, "message", message);
+    yyjson_mut_obj_add_str(doc, out, "kind", conflict.kind);
+    yyjson_mut_obj_add_str(doc, out, "message", conflict.message);
+    yyjson_mut_obj_add_uint(doc, out, "applied_files", 0);
+    if (conflict.edit)
+        yyjson_mut_obj_add_uint(doc, out, "edit", conflict.edit);
+    if (conflict.overlapping_edit)
+        yyjson_mut_obj_add_uint(doc, out, "overlapping_edit", conflict.overlapping_edit);
     yyjson_mut_obj_add_strcpy(doc, out, "revision", c->before);
     yyjson_mut_obj_add_strncpy(doc, out, "content", source->text, keep);
     yyjson_mut_obj_add_bool(doc, out, "truncated", keep < source->length);
@@ -52,6 +59,8 @@ static void conflict_receipt(const change *c, const ah_edit_text *source, const 
 static ah_code prepare(ah_local_tools *tools, change *c, yyjson_val *file, const ah_tool_call *call,
                        ah_tool_result *result, ah_error *error) {
     yyjson_val *path = yyjson_obj_get(file, "path");
+    if (yyjson_obj_get(file, "base_snapshot"))
+        return ah_fail(error, AH_INVALID, "Edit snapshot was not resolved");
     if (call->require_revision && !yyjson_obj_get(file, "base_revision"))
         return ah_fail(error, AH_INVALID, "Coordinated edits require base_revision for every file");
     c->path = yyjson_get_str(path);
@@ -64,15 +73,15 @@ static ah_code prepare(ah_local_tools *tools, change *c, yyjson_val *file, const
         return ah_fail(error, code, "Cannot read stable edit source");
     c->old_size = source.length;
     ah_hash_bytes(source.text, source.length, c->before);
-    const char *conflict = NULL;
+    ah_edit_conflict conflict = {0};
     yyjson_val *base = yyjson_obj_get(file, "base_revision");
     if (base && !yyjson_equals_str(base, c->before)) {
-        conflict = "Base revision changed";
+        conflict = (ah_edit_conflict){.kind = "stale_file", .message = "Base revision changed"};
         code = AH_INVALID;
     } else
         code = ah_local_edit(&source, yyjson_obj_get(file, "edits"), call, &c->edited, &conflict,
                              error);
-    if (conflict)
+    if (conflict.message)
         conflict_receipt(c, &source, conflict, call, result, error);
     free(source.text);
     if (code == AH_OK) {

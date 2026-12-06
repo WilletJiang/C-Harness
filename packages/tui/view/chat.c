@@ -4,19 +4,56 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BUSY_PULSE_MS = 85, PALETTE_ROWS = 6, PREVIEW_ROWS = 5 };
+enum { BUSY_TICK_MS = 110, BUSY_WORD_TICKS = 20, PALETTE_ROWS = 6, PREVIEW_ROWS = 5 };
+
+static bool render_busy_word(text_buf *out, const char *word, unsigned room, unsigned sweep,
+                             unsigned *used) {
+    unsigned len = (unsigned)strlen(word);
+    if (!view_buf_puts(out, S_AMBER))
+        return false;
+    if (room <= len)
+        return view_emit_line(out, word, len, room, used) && view_buf_puts(out, S_RST);
+
+    unsigned end = sweep < len ? sweep : len;
+    unsigned start = sweep > 3 ? sweep - 3 : 0;
+    *used = len + 1;
+    if (start < end) {
+        if (!view_buf_put(out, word, start) || !view_buf_puts(out, "\033[1;38;5;222m") ||
+            !view_buf_put(out, word + start, end - start) || !view_buf_puts(out, S_RST S_AMBER) ||
+            !view_buf_put(out, word + end, len - end))
+            return false;
+    } else if (!view_buf_puts(out, word)) {
+        return false;
+    }
+    return view_buf_puts(out, "…" S_RST);
+}
 
 static bool render_busy(text_buf *out, const tui_view_status *status, unsigned width,
                         unsigned *lines, bool streaming, uint64_t now_ms) {
-    static const char *const pulse[] = {"⠉", "⠚", "⠴", "⢤", "⣀", "⡤", "⠦", "⠓"};
-    const char *spin = pulse[(now_ms / BUSY_PULSE_MS) % (sizeof(pulse) / sizeof(*pulse))];
-    const char *label = streaming ? "Streaming" : "Working";
+    enum { THINKING, TOOLING, WRITING, WAITING };
+    static const char *const words[][4] = {
+        [THINKING] = {"Pondering", "Noodling", "Percolating", "Hatching"},
+        [TOOLING] = {"Tinkering", "Wrangling", "Scouting", "Cobbling"},
+        [WRITING] = {"Wordsmithing", "Weaving", "Unspooling", "Stitching"},
+        [WAITING] = {"Rallying", "Coordinating", "Huddling", "Checking in"},
+    };
+    static const char *const stars[] = {"·", "✧", "✦", "✶", "✷", "✶", "✦", "✧"};
+    uint64_t tick = now_ms / BUSY_TICK_MS;
+    unsigned phase = THINKING;
+    if (status->active_tools)
+        phase = TOOLING;
+    else if (streaming)
+        phase = WRITING;
+    else if (status->state && !strcmp(status->state, "waiting_agents"))
+        phase = WAITING;
+    const char *word = words[phase][tick / BUSY_WORD_TICKS % (sizeof(words[0]) / sizeof(words[0][0]))];
+    const char *star = stars[tick % (sizeof(stars) / sizeof(*stars))];
     const char *activity = status->activity;
     const char hint[] = "esc to cancel";
     const unsigned hint_width = sizeof(hint) - 1;
     unsigned inset = width > 4 ? 2 : 0;
     if (!view_newline(out, lines) || !view_buf_repeat(out, " ", inset) ||
-        !view_buf_puts(out, S_AMBER) || !view_buf_puts(out, spin) || !view_buf_puts(out, S_RST))
+        !view_buf_puts(out, S_AMBER) || !view_buf_puts(out, star) || !view_buf_puts(out, S_RST))
         return false;
     if (width <= inset + 2)
         return true;
@@ -24,26 +61,28 @@ static bool render_busy(text_buf *out, const tui_view_status *status, unsigned w
     unsigned label_width;
     unsigned used = inset + 2;
     if (!view_buf_puts(out, " ") ||
-        !view_emit_line(out, label, strlen(label), width - used, &label_width))
+        !render_busy_word(out, word, width - used, (unsigned)(tick % BUSY_WORD_TICKS), &label_width))
         return false;
     used += label_width;
     bool has_activity = activity && *activity;
-    bool show_hint = width - used >= hint_width + (has_activity ? 19u : 3u);
+    unsigned gap = width >= 48 && label_width < 14 ? 16 - label_width : 2;
+    bool show_hint = !status->replying && width - used >= hint_width + (has_activity ? gap + 17 : 3);
     unsigned room = width - used - (show_hint ? hint_width + 3 : 0);
-    if (has_activity && room > 2) {
+    if (has_activity && room > gap) {
         char extra[24] = "";
         unsigned extra_width = 0;
         if (status->active_tools > 1) {
             extra_width = (unsigned)snprintf(extra, sizeof(extra), " (+%u)", status->active_tools - 1);
-            if (extra_width + 10 > room)
+            if (extra_width + gap + 8 > room)
                 extra_width = 0;
         }
         unsigned activity_width;
-        if (!view_buf_puts(out, "  " S_DIM) ||
-            !view_emit_line(out, activity, strlen(activity), room - 2 - extra_width, &activity_width) ||
+        if (!view_buf_repeat(out, " ", gap) || !view_buf_puts(out, S_DIM) ||
+            !view_emit_line(out, activity, strlen(activity), room - gap - extra_width,
+                            &activity_width) ||
             (extra_width && !view_buf_puts(out, extra)) || !view_buf_puts(out, S_RST))
             return false;
-        used += 2 + activity_width + extra_width;
+        used += gap + activity_width + extra_width;
     }
     return !show_hint || (view_buf_repeat(out, " ", width - used - hint_width - 1) &&
                           view_buf_puts(out, S_FAINT) && view_buf_puts(out, hint) &&
@@ -57,7 +96,7 @@ static bool state_is_quiet(const char *s) {
 
 static const char *composer_hint(const tui_view_status *status) {
     if (status->replying)
-        return "Type your answer, or press Esc to close the reply";
+        return "Type your answer, or Esc to reply later";
     const tui_pending_card *pending = status->pending;
     if (pending && pending->active && pending->kind) {
         if (!strcmp(pending->kind, "input"))
@@ -67,8 +106,9 @@ static const char *composer_hint(const tui_view_status *status) {
     }
     if (status->agent)
         return "/main to return to the main session";
-    return status->busy ? "Queue steering message while running..."
-                        : "Ask ah anything, or type / for commands";
+    return status->steering ? "Queue steering message while running..."
+           : status->busy ? "Wait for steering to become available..."
+                          : "Ask ah anything, or type / for commands";
 }
 
 bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned cols, unsigned rows,
@@ -177,7 +217,6 @@ bool tui_view_render_chat(tui_view *v, const tui_view_status *status, unsigned c
             goto fail;
     }
 
-    // 2. Busy strip: one pulsing glyph, stable label, and cancel shortcut.
     if (show_busy && !render_busy(out, status, width, &lines, plen != 0, now_ms))
         goto fail;
 
@@ -526,5 +565,5 @@ int tui_view_timeout(const tui_view_status *status, uint64_t now_ms) {
     if (!status || !status->busy || (status->picker && status->picker->open) ||
         (status->auth && status->auth->open))
         return -1;
-    return (int)(BUSY_PULSE_MS - now_ms % BUSY_PULSE_MS);
+    return (int)(BUSY_TICK_MS - now_ms % BUSY_TICK_MS);
 }

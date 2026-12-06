@@ -45,8 +45,10 @@ static ah_code finish_error(ah_engine *e, core_session *session, core_operation 
     yyjson_mut_val *body = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, body);
     yyjson_mut_obj_add_str(doc, body, "error", message);
-    if (reason == ARGUMENTS_REJECTED)
+    if (reason == ARGUMENTS_REJECTED) {
         yyjson_mut_obj_add_str(doc, body, "kind", "invalid_arguments");
+        yyjson_mut_obj_add_strcpy(doc, body, "tool", op->name);
+    }
     char *json = ah_mut_write(doc);
     ah_mut_doc_free(doc);
     if (!json)
@@ -94,7 +96,7 @@ ah_code core_pause_approval(ah_engine *e, core_session *session, core_operation 
 }
 bool core_auto_approve(core_tool *tool, core_operation *op) {
     op->auto_approved = tool && !tool->work && !strcmp(op->status, "pending") &&
-                        ah_local_auto_approve_call(&tool->tool, op->arguments);
+                        ah_local_auto_approve_call(&tool->tool, core_execution_args(op));
     return op->auto_approved;
 }
 
@@ -236,6 +238,11 @@ ah_code core_execute_operation(ah_engine *e, core_session *session, core_operati
                             validation.message[0] ? validation.message
                                                   : "tool arguments failed schema validation",
                             ARGUMENTS_REJECTED, err);
+    valid = core_snapshot_arguments(e, session->id, op, registered, &validation);
+    if (valid != AH_OK)
+        return valid == AH_INVALID ? finish_error(e, session, op, validation.message,
+                                                    ARGUMENTS_REJECTED, err)
+                                   : ah_fail(err, valid, "%s", validation.message);
     if (op->approval && op->decision != 1 && !ah_approve_all(e) &&
         !core_auto_approve(registered, op))
         return core_pause_approval(e, session, op, err);
@@ -362,7 +369,7 @@ ah_code core_dispatch_tool(ah_engine *e, core_session *session, core_operation *
     checkpoint_context checkpoints = {e, session->id, op->id, 0};
     ah_tool_call call = {.session_id = session->id,
                          .operation_id = op->id,
-                         .arguments_json = op->arguments,
+                         .arguments_json = core_execution_args(op),
                          .cancelled = core_cancelled,
                          .cancel_context = e,
                          .deadline_ms = tool_deadline,

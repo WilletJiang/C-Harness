@@ -163,8 +163,7 @@ ah_code tui_open_pending_picker(tui_app *app, ah_error *error) {
     }
     if (!strcmp(st, "input")) {
         snprintf(app->reply_operation, sizeof(app->reply_operation), "%s", op_id);
-        snprintf(app->notice, sizeof(app->notice), "%s", jstr(args, "question"));
-        app->status.notice_error = false;
+        snprintf(app->ask_seen, sizeof(app->ask_seen), "%s", op_id);
         yyjson_doc_free(doc);
         return AH_OK;
     }
@@ -202,6 +201,13 @@ static void command_id(char id[80]) {
              (long)getpid(), (unsigned long long)++serial);
 }
 
+static void show_queue_feedback(tui_app *app, const char *text) {
+    app->notice[0] = 0;
+    app->status.notice_error = false;
+    app->queue_feedback = text;
+    app->queue_feedback_until = ah_now_ms() + 1800;
+}
+
 static ah_code answer_question(tui_app *app, const char *operation, const char *text,
                                ah_error *error) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -223,14 +229,12 @@ static ah_code answer_question(tui_app *app, const char *operation, const char *
     free(json);
     if (code != AH_OK)
         return code;
-    if (app->running)
+    if (app->running) {
         snprintf(app->queued_operation, sizeof(app->queued_operation), "%s", operation);
+        show_queue_feedback(app, "Answer queued");
+    }
     app->reply_operation[0] = 0;
-    app->notice[0] = 0;
-    app->status.notice_error = false;
-    if (app->running)
-        snprintf(app->notice, sizeof(app->notice), "Answer queued");
-    else if (!tui_start_run(app, error))
+    if (!app->running && !tui_start_run(app, error))
         tui_show_error(app, AH_IO, error);
     return code;
 }
@@ -240,13 +244,15 @@ static ah_code submit(tui_app *app, const char *text, ah_error *error) {
         snprintf(error->message, sizeof(error->message), "Loading model catalog");
         return AH_BUSY;
     }
+    if (app->input_route_changed)
+        return ah_fail(error, AH_BUSY, "Conversation changed. Draft kept; press Enter again.");
     char id[80];
     command_id(id);
     ah_engine *engine = app->cli->engine;
     if (app->reply_operation[0])
         return answer_question(app, app->reply_operation, text, error);
     if (!strcmp(app->pending_status, "input") &&
-        (!app->running || !app->pending_background || tui_viewing_child(app))) {
+        (!app->running || !app->pending_background)) {
         if (!strcmp(app->operation, app->queued_operation))
             return ah_fail(error, AH_BUSY, "Answer is already queued");
         return answer_question(app, app->operation, text, error);
@@ -258,12 +264,12 @@ static ah_code submit(tui_app *app, const char *text, ah_error *error) {
             snprintf(error->message, sizeof(error->message), "Wait for the current run to send the attached image");
             return AH_BUSY;
         }
+        if (!app->status.steering || app->stopping)
+            return ah_fail(error, AH_BUSY, "Steering is not available yet. Draft kept.");
         ah_code code = ah_steer_turn(engine, app->session, app->turn, id, text, NULL, error);
-        if (code == AH_OK) {
-            app->status.notice_error = false;
-            snprintf(app->notice, sizeof(app->notice), "Steering queued");
-        }
-        return code;
+        if (code == AH_OK)
+            show_queue_feedback(app, "Steering queued");
+        return code == AH_BUSY ? ah_fail(error, code, "Steering closed. Draft kept.") : code;
     }
     ah_code code = tui_submit_input(app, id, text, error);
     if (code == AH_OK) {
@@ -294,9 +300,7 @@ static ah_code decide_pending(tui_app *app, bool approve, ah_error *error) {
         tui_picker_close(app);
         if (app->running) {
             strcpy(app->queued_operation, app->operation);
-            app->status.notice_error = false;
-            snprintf(app->notice, sizeof(app->notice), "%s queued",
-                     approve ? "Approval" : "Denial");
+            show_queue_feedback(app, approve ? "Approval queued" : "Denial queued");
         } else {
             if (!tui_start_run(app, error))
                 tui_show_error(app, AH_IO, error);
@@ -335,6 +339,7 @@ static ah_code command(tui_app *app, const char *name, ah_error *error) {
     }
     if (!strcmp(name, "cancel")) {
         if (app->running) {
+            app->stopping = true;
             ah_cancel(app->cli->engine);
             app->status.notice_error = false;
             snprintf(app->notice, sizeof(app->notice), "Stopping");
@@ -366,12 +371,12 @@ static ah_code command(tui_app *app, const char *name, ah_error *error) {
             ++text;
         char id[80];
         command_id(id);
+        if (!app->status.steering || app->stopping)
+            return ah_fail(error, AH_BUSY, "Steering is not available. Draft kept.");
         ah_code code = ah_queue_turn_input(app->cli->engine, app->session, app->turn, id, text,
                                            NULL, error);
-        if (code == AH_OK) {
-            app->status.notice_error = false;
-            snprintf(app->notice, sizeof(app->notice), "Note queued for the next model request");
-        }
+        if (code == AH_OK)
+            show_queue_feedback(app, "Note queued for the next model request");
         return code;
     }
     if (!strcmp(name, "inspect")) {
@@ -462,9 +467,8 @@ void tui_handle_key(void *context, tui_key key, const char *text, size_t count) 
     tui_app *app = context;
     if (app->quit)
         return;
-    if (key == TUI_ESCAPE && !app->picker.open && app->reply_operation[0]) {
+    if (key == TUI_ESCAPE && !app->picker.open && !app->auth.open && app->reply_operation[0]) {
         app->reply_operation[0] = 0;
-        app->notice[0] = 0;
         return;
     }
     tui_restore_history(app);
@@ -474,7 +478,7 @@ void tui_handle_key(void *context, tui_key key, const char *text, size_t count) 
         return;
     }
     ah_error error = {0};
-    if (key == TUI_PASTE || key == TUI_ENTER) {
+    if (!app->reply_operation[0] && (key == TUI_PASTE || key == TUI_ENTER)) {
         size_t size = count;
         const char *path = key == TUI_PASTE ? text : tui_view_draft(app->view, &size);
         ah_code attachment = tui_attach_image_path(app, path, size, &error);

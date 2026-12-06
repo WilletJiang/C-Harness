@@ -10,8 +10,8 @@ const char ah_find_schema[] =
     "\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1024},"
     "\"syntax\":{\"type\":\"string\",\"enum\":[\"literal\",\"ere\"]},"
     "\"glob\":{\"type\":\"string\",\"maxLength\":256},"
-    "\"context_lines\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":5},"
-    "\"max_results\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},"
+    "\"context_lines\":{\"type\":\"integer\",\"minimum\":0},"
+    "\"max_results\":{\"type\":\"integer\",\"minimum\":1},"
     "\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000000},"
     "\"snapshot\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64}},"
     "\"additionalProperties\":false}";
@@ -309,11 +309,15 @@ ah_code ah_local_find(void *context, const ah_tool_call *call, ah_tool_result *r
                        .context = 2,
                        .max_results = 20};
     yyjson_val *v = yyjson_obj_get(root, "context_lines");
-    if (v)
-        out.context = (unsigned)yyjson_get_num(v);
+    double context_lines_requested = v ? yyjson_get_num(v) : out.context;
+    out.context = context_lines_requested > 5 ? 5 : (unsigned)context_lines_requested;
     v = yyjson_obj_get(root, "max_results");
-    if (v)
-        out.max_results = (size_t)yyjson_get_num(v);
+    double max_results_requested = v ? yyjson_get_num(v) : (double)out.max_results;
+    out.max_results = max_results_requested > 100 ? 100 : (size_t)max_results_requested;
+    if (context_lines_requested > 5)
+        yyjson_mut_obj_add_uint(doc, output, "context_lines_used", out.context);
+    if (max_results_requested > 100)
+        yyjson_mut_obj_add_uint(doc, output, "max_results_used", out.max_results);
     size_t limit = ah_local_view_limit(call);
     size_t reserve = files ? 384 : 1024;
     out.remaining = limit > reserve ? limit - reserve : 0;

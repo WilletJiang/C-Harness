@@ -207,7 +207,7 @@ static void bounded_views(void) {
     assert(defaults.max_model_tool_bytes == budgets[0]);
     for (size_t i = 0; i < sizeof(budgets) / sizeof(budgets[0]); i++) {
         f.engine->config.max_model_tool_bytes = budgets[i];
-        char *view = core_result_view(f.engine, "operation", large, true);
+        char *view = core_result_view(f.engine, "operation", large, true, 0);
         assert(view && (!budgets[i] || strlen(view) <= budgets[i]));
         yyjson_doc *doc = parse(view);
         yyjson_val *root = yyjson_doc_get_root(doc), *result = yyjson_obj_get(root, "result");
@@ -227,7 +227,7 @@ static void bounded_views(void) {
         }
         yyjson_doc_free(doc);
         free(view);
-        view = core_result_view(f.engine, "operation", "{\"value\":7}", false);
+        view = core_result_view(f.engine, "operation", "{\"value\":7}", false, 0);
         assert(view && !strcmp(view, "{\"is_error\":false,\"result\":{\"value\":7}}"));
         free(view);
     }

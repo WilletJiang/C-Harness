@@ -49,6 +49,15 @@ bool core_mailbox_close_if_idle(ah_engine *e, const char *sid) {
     pthread_mutex_unlock(&e->mailbox_lock);
     return idle;
 }
+bool ah_steering_ready(ah_engine *e, const char *sid, unsigned turn) {
+    if (!e || !sid || !*sid || !turn)
+        return false;
+    pthread_mutex_lock(&e->mailbox_lock);
+    bool ready = turn == e->active_turn && !strcmp(sid, e->active_session);
+    pthread_mutex_unlock(&e->mailbox_lock);
+    return ready;
+}
+
 ah_code ah_steer(ah_engine *e, const char *sid, const char *command, const char *text,
                  ah_error *err) {
     return ah_steer_turn(e, sid, 0, command, text, NULL, err);

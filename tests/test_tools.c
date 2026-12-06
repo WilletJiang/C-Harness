@@ -234,6 +234,7 @@ static void test_schema(void) {
     CHECK(ah_schema_validate(schema, "{\"x\":2.0}", &error) == AH_OK);
     CHECK(ah_schema_validate(schema, "{\"x\":0}", &error) == AH_INVALID);
     CHECK(ah_schema_validate(schema, "{\"x\":4}", &error) == AH_INVALID);
+    CHECK(strstr(error.message, "$.x: maximum is 3"));
     CHECK(ah_schema_validate(schema, "{\"x\":2,\"y\":0}", &error) == AH_INVALID);
     CHECK(ah_schema_validate(schema, "{}", &error) == AH_INVALID);
     CHECK(ah_schema_validate(schema, "{\"x\":1,\"x\":2}", &error) == AH_INVALID);
@@ -392,6 +393,19 @@ int main(int argc, char **argv) {
     CHECK(yyjson_get_bool(yyjson_obj_get(yyjson_doc_get_root(doc), "truncated")));
     CHECK(yyjson_get_int(yyjson_obj_get(yyjson_doc_get_root(doc), "exit_code")) == 0);
     yyjson_doc_free(doc);
+    ah_tool *exec = lookup("exec");
+    ah_tool_result failure = {0};
+    ah_tool_call command = {.output_limit = 4096, .deadline_ms = ah_now_ms() + 5000,
+                            .arguments_json = "{\"argv\":[\"/bin/sh\",\"-c\","
+                                "\"yes output | head -c 10000; echo; "
+                                "echo 'AssertionError: expected value'; exit 8\"]}"};
+    CHECK(exec->execute(exec->context, &command, &failure, &error) == AH_OK);
+    CHECK(failure.is_error && !failure.outcome_unknown && failure.json);
+    doc = yyjson_read(failure.json, strlen(failure.json), 0);
+    CHECK(yyjson_equals_str(yyjson_obj_get(yyjson_doc_get_root(doc), "diagnostic"),
+                            "AssertionError: expected value"));
+    yyjson_doc_free(doc);
+    free(failure.json);
     args = exec_arguments(executable, "binary", NULL);
     doc = tools_invoke("exec", args, 1024, ah_now_ms() + 5000, NULL, NULL, AH_OK, false);
     free(args);

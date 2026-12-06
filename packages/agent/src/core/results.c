@@ -1,4 +1,103 @@
 #include "core.h"
+#include "../tools/local_internal.h"
+
+static ah_code snapshot_revision(ah_engine *e, const char *sid, const char *operation,
+                                 uint64_t seq, yyjson_val *path, char revision[65],
+                                 ah_error *error) {
+    sqlite3_stmt *s = NULL;
+    ah_code code = core_prepare(e,
+        "SELECT o.result,o.name FROM operations o WHERE o.seq=?2 AND o.status='done' "
+        "AND o.result_format=0 AND o.is_error=0 AND ("
+        "EXISTS(SELECT 1 FROM result_refs r WHERE r.operation_id=o.id AND r.session_id=?1) OR "
+        "EXISTS(SELECT 1 FROM work_calls a JOIN work_calls b ON b.parent_id=a.parent_id "
+        "WHERE a.operation_id=o.id AND a.session_id=?1 AND b.session_id=?1 AND b.operation_id=?3))",
+        &s, error);
+    if (code != AH_OK)
+        return code;
+    sqlite3_bind_text(s, 1, sid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(s, 2, (sqlite3_int64)seq);
+    sqlite3_bind_text(s, 3, operation, -1, SQLITE_TRANSIENT);
+    int step = sqlite3_step(s);
+    revision[0] = 0;
+    if (step == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(s, 1);
+        const char *json = (const char *)sqlite3_column_text(s, 0);
+        core_tool *tool = core_find_tool(e, name);
+        bool search = tool && tool->tool.execute == ah_local_find;
+        bool file = tool && tool->tool.execute == ah_local_read_file;
+        yyjson_doc *doc = json && (file || search)
+                              ? yyjson_read(json, (size_t)sqlite3_column_bytes(s, 0), 0) : NULL;
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        if (yyjson_is_true(yyjson_obj_get(root, "ok"))) {
+            yyjson_val *rows = yyjson_obj_get(root, "results");
+            size_t count = search ? yyjson_arr_size(rows) : 1;
+            for (size_t i = 0; i < count; i++) {
+                yyjson_val *row = search ? yyjson_arr_get(rows, i) : root;
+                if (!yyjson_equals(path, yyjson_obj_get(row, "path")))
+                    continue;
+                const char *hash = yyjson_get_str(yyjson_obj_get(row, "revision"));
+                if (!hash || strspn(hash, "0123456789abcdef") != 64 || hash[64] ||
+                    (revision[0] && strcmp(revision, hash))) {
+                    revision[0] = 0;
+                    break;
+                }
+                memcpy(revision, hash, 65);
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    sqlite3_finalize(s);
+    if (step != SQLITE_ROW && step != SQLITE_DONE)
+        return ah_fail(error, AH_IO, "Cannot look up edit snapshot");
+    return revision[0] ? AH_OK : ah_fail(error, AH_INVALID,
+        "No file version for %.160s in base_snapshot; read that path before editing",
+        yyjson_get_str(path));
+}
+
+ah_code core_snapshot_arguments(ah_engine *e, const char *sid, core_operation *op,
+                                core_tool *tool, ah_error *error) {
+    bool apply = tool && tool->tool.execute == ah_local_apply;
+    if (!apply && (!tool || tool->tool.execute != ah_local_write_file))
+        return AH_OK;
+    yyjson_doc *doc = yyjson_read(op->arguments, strlen(op->arguments), 0);
+    if (!doc)
+        return ah_fail(error, AH_IO, "Cannot read validated edit arguments");
+    yyjson_val *root = yyjson_doc_get_root(doc), *files = yyjson_obj_get(root, "files");
+    size_t count = apply ? yyjson_arr_size(files) : 1;
+    yyjson_mut_doc *resolved = NULL;
+    ah_code code = AH_OK;
+    for (size_t i = 0; i < count && code == AH_OK; i++) {
+        yyjson_val *file = apply ? yyjson_arr_get(files, i) : root;
+        yyjson_val *snapshot = yyjson_obj_get(file, "base_snapshot");
+        if (!snapshot)
+            continue;
+        if (yyjson_obj_get(file, "base_revision") ||
+            yyjson_is_true(yyjson_obj_get(file, "expect_absent"))) {
+            code = ah_fail(error, AH_INVALID, "Use base_snapshot without base_revision or expect_absent");
+            break;
+        }
+        char revision[65];
+        code = snapshot_revision(e, sid, op->id, (uint64_t)yyjson_get_num(snapshot),
+                                 yyjson_obj_get(file, "path"), revision, error);
+        if (code != AH_OK)
+            break;
+        if (!resolved)
+            resolved = yyjson_doc_mut_copy(doc, NULL);
+        yyjson_mut_val *out = yyjson_mut_doc_get_root(resolved);
+        yyjson_mut_val *entry = apply ? yyjson_mut_arr_get(yyjson_mut_obj_get(out, "files"), i) : out;
+        if (!entry || !yyjson_mut_obj_remove_str(entry, "base_snapshot") ||
+            !yyjson_mut_obj_add_strcpy(resolved, entry, "base_revision", revision))
+            code = ah_fail(error, AH_IO, "Cannot prepare edit snapshot");
+    }
+    if (code == AH_OK && resolved) {
+        op->resolved_arguments = yyjson_mut_write(resolved, 0, NULL);
+        if (!op->resolved_arguments)
+            code = ah_fail(error, AH_IO, "Cannot encode edit snapshot");
+    }
+    yyjson_mut_doc_free(resolved);
+    yyjson_doc_free(doc);
+    return code;
+}
 
 static size_t utf8_prefix(const char *text, size_t length) {
     while (length && ((unsigned char)text[length] & 0xc0) == 0x80)
@@ -7,11 +106,16 @@ static size_t utf8_prefix(const char *text, size_t length) {
 }
 
 /* Stored once with the receipt. Later budget changes must not rewrite history. */
-char *core_result_view(ah_engine *e, const char *id, const char *json, bool is_error) {
+char *core_result_view(ah_engine *e, const char *id, const char *json, bool is_error,
+                       uint64_t snapshot) {
     size_t length = strlen(json), budget = e->config.max_model_tool_bytes;
     yyjson_doc *parsed = yyjson_read(json, length, 0);
     if (!parsed)
         return NULL;
+    yyjson_val *receipt = yyjson_doc_get_root(parsed);
+    if (is_error || (!yyjson_is_str(yyjson_obj_get(receipt, "revision")) &&
+                     !yyjson_is_uint(yyjson_obj_get(receipt, "total_excerpts"))))
+        snapshot = 0;
     size_t preview = budget && length > budget ? utf8_prefix(json, budget / 2) : length;
     bool truncated = preview < length;
     for (;;) {
@@ -36,11 +140,23 @@ char *core_result_view(ah_engine *e, const char *id, const char *json, bool is_e
                 yyjson_get_len(yyjson_obj_get(note, "next_action")) <= 192 &&
                 yyjson_obj_size(note) == 3)
                 yyjson_mut_obj_add_val(d, value, "retry_feedback", yyjson_val_mut_copy(d, note));
+            if (is_error && budget >= 4096) {
+                yyjson_val *payload = yyjson_doc_get_root(parsed);
+                const char *fields[] = {"kind", "message", "diagnostic", "exit_code", "outcome_unknown"};
+                for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
+                    yyjson_val *item = yyjson_obj_get(payload, fields[i]);
+                    if (item && (yyjson_is_int(item) || yyjson_is_bool(item) ||
+                                 (yyjson_is_str(item) && yyjson_get_len(item) <= 256)))
+                        yyjson_mut_obj_add_val(d, value, fields[i], yyjson_val_mut_copy(d, item));
+                }
+            }
             yyjson_mut_obj_add_strcpy(d, value, "operation_id", id);
             yyjson_mut_obj_add_uint(d, value, "total_bytes", length);
             yyjson_mut_obj_add_str(d, value, "retrieval_tool", "read_result");
             yyjson_mut_obj_add_strncpy(d, value, "preview", json, preview);
         }
+        if (snapshot && yyjson_mut_is_obj(value))
+            yyjson_mut_obj_add_uint(d, value, "snapshot_ref", snapshot);
         yyjson_mut_obj_add_val(d, root, "result", value);
         char *out = ah_mut_write(d);
         ah_mut_doc_free(d);

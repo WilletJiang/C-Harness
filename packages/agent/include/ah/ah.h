@@ -188,6 +188,7 @@ ah_code ah_steer(ah_engine *engine, const char *session_id, const char *command_
 ah_code ah_steer_turn(ah_engine *engine, const char *session_id, unsigned expected_turn,
                       const char *command_id, const char *text, unsigned *accepted_turn,
                       ah_error *error);
+bool ah_steering_ready(ah_engine *engine, const char *session_id, unsigned turn);
 /* Queue text for the next settled request without superseding current inference. */
 ah_code ah_queue_turn_input(ah_engine *engine, const char *session_id, unsigned expected_turn,
                             const char *command_id, const char *text, unsigned *accepted_turn,

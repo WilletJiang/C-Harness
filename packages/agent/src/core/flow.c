@@ -1,5 +1,6 @@
 #include "work.h"
 #include "flow_vm.h"
+#include "../tools/local_internal.h"
 #include <stdio.h>
 
 /* Read each committed wave once. Cold replay also needs the original arguments
@@ -47,9 +48,12 @@ static ah_code history(ah_engine *e, const ah_tool_call *call, yyjson_mut_doc *d
             if (live && i == 2)
                 continue;
             yyjson_doc *part = yyjson_read(json, strlen(json), 0);
-            bool ok =
-                part && yyjson_mut_obj_add_val(doc, row, i == 2 ? "args" : "result",
-                                               yyjson_val_mut_copy(doc, yyjson_doc_get_root(part)));
+            yyjson_mut_val *value = part ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(part)) : NULL;
+            core_tool *tool = i == 3 && !failed ? core_find_tool(e, name) : NULL;
+            if (tool && (tool->tool.execute == ah_local_read_file || tool->tool.execute == ah_local_find) &&
+                (yyjson_mut_obj_get(value, "revision") || yyjson_mut_obj_get(value, "total_excerpts")))
+                yyjson_mut_obj_add_uint(doc, value, "snapshot_ref", (uint64_t)sqlite3_column_int64(s, 6));
+            bool ok = value && yyjson_mut_obj_add_val(doc, row, i == 2 ? "args" : "result", value);
             yyjson_doc_free(part);
             if (!ok) {
                 code = ah_fail(error, AH_IO, "Cannot read flow child receipt");
@@ -217,9 +221,9 @@ ah_code core_flow_register(ah_engine *e, ah_error *error) {
     const ah_tool tool = {
         .name = "flow",
         .description =
-            "Run async JavaScript. await tools.NAME(args) calls session tools with normal "
-            "approvals. Use Promise.all for independent edits or reads; await edits before "
-            "tools.test({}). Return only the needed value. No OS/network APIs.",
+            "Async JS for dependent tools or results; batch independent calls directly. "
+            "await tools.NAME(args) uses approvals. Use Promise.allSettled and reason.message "
+            "for all outcomes. No OS/network APIs.",
         .parameters_json =
             "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\",\"minLength\":1,"
             "\"maxLength\":32768}},\"required\":[\"script\"],\"additionalProperties\":false}",

@@ -8,10 +8,9 @@ static const char session_prompt[] =
     "with a plausible default. Check evidence and prior answers. Ask in the user's language "
     "with useful options and a recommendation, or free text. Set blocking=false for independent "
     "work. Wait before dependent choices. State reversible assumptions and follow approvals.\n\n"
-    "Follow workspace guidance and preserve user changes. Use find mode=files for listings (ls) "
-    "or search source with literal {\"query\":\"name\"} or syntax=ere. Use read_file for "
-    "known lines and exec for commands when available. Batch independent calls "
-    "with Promise.all in flow. Group guarded edits by file and use revisions.\n\n"
+    "Follow workspace guidance and preserve user changes. Use find to list or search, read_file "
+    "for known lines, and exec for commands. Send independent calls in one response; use flow "
+    "for dependent work. Group edits by file and use read snapshots.\n\n"
     "Integrate corrections into the active task. After compaction or interruption, use recall or "
     "read_result for missing evidence and check uncertain effects before retrying. "
     "Verify deliverables and report progress, checks and blockers.";

@@ -221,8 +221,6 @@ void tui_stream_render(tui_app *app) {
         app->preview[size - start] = 0;
     }
     pthread_mutex_unlock(&app->preview_lock);
-    if (chunk || app->preview[0])
-        tui_activity_flush(app);
     if (!chunk)
         return;
     print_assistant(app, first);

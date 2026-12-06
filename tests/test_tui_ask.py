@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import sqlite3
 import struct
 import subprocess
@@ -53,8 +54,11 @@ class BackgroundProvider(Provider):
         n = len(self.server.requests)
         self.server.requests.append(request)
         if n == 0:
+            args = {"question": QUESTION, "blocking": False}
+            if self.server.choices:
+                args["options"] = CHOICES
             output = [{"type": "function_call", "name": "ask", "call_id": "background",
-                       "arguments": json.dumps({"question": QUESTION, "blocking": False})}]
+                       "arguments": json.dumps(args)}]
         else:
             if n == 1:
                 self.server.working.set()
@@ -128,11 +132,11 @@ def network_backoff(binary):
             worker.join()
 
 
-def background_reply(binary):
+def background_reply(binary, choices=False):
     with LoopbackServer(("127.0.0.1", 0), BackgroundProvider) as server, \
          tempfile.TemporaryDirectory(prefix="ah-tui-live-question-") as directory:
         root = Path(directory)
-        server.requests = []
+        server.requests, server.choices = [], choices
         server.working, server.release = threading.Event(), threading.Event()
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -140,21 +144,39 @@ def background_reply(binary):
             with terminal(binary, root, server, "--model", "fixture") as master:
                 receive(master, b"Ask ah anything")
                 os.write(master, b"Start independent work\r")
-                receive(master, b"Question available. Use /pending to reply.")
+                if choices:
+                    expect_choices(master)
+                    os.write(master, b"\x1b")
+                    receive(master, b"Queue steering message while running")
+                else:
+                    receive(master, b"Type your answer")
                 assert server.working.wait(3)
                 os.write(master, b"/note Include a sidebar\r")
                 receive(master, b"Note queued for the next model request")
-                os.write(master, b"/pending\r")
-                receive(master, b"Type your answer")
-                os.write(master, "保持结果简洁\r".encode())
-                receive(master, b"Queue steering message while running")
+                if choices:
+                    os.write(master, b"/pending\r")
+                    expect_choices(master)
+                    os.write(master, b"\r")
+                    receive(master, b"Answer queued")
+                else:
+                    os.write(master, "保持结果简洁\r".encode())
+                    frames = receive(master, b"Answer queued")
+                    frames = frames[frames.index(b"Answer queued"):]
+                    for _ in range(32):
+                        frames += receive(master, b"\x1b[?2026l", timeout=1)
+                        if any(b"Queue steering message while running" in frame and
+                               b"Answer queued" not in frame for frame in
+                               re.findall(rb"\x1b\[\?2026h(.*?)\x1b\[\?2026l", frames, re.S)):
+                            break
+                    else:
+                        raise AssertionError("Queued answer stayed visible during the run")
                 assert len(server.requests) == 2
                 server.release.set()
                 receive(master, b"Background answer recorded.")
             assert len(server.requests) == 3
             final_input = server.requests[-1]["input"]
             assert final_input[-2] == {"role": "user", "content": "Include a sidebar"}
-            assert json.loads(final_input[-1]["content"])["answer"] == "保持结果简洁"
+            assert json.loads(final_input[-1]["content"])["answer"] == (CHOICES[0] if choices else "保持结果简洁")
         finally:
             server.release.set()
             server.shutdown()
@@ -214,4 +236,5 @@ def main():
 if __name__ == "__main__":
     main()
     background_reply(Path(sys.argv[1]).resolve())
+    background_reply(Path(sys.argv[1]).resolve(), choices=True)
     network_backoff(Path(sys.argv[1]).resolve())

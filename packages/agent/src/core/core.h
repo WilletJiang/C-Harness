@@ -76,12 +76,13 @@ static inline unsigned core_calls_left(unsigned limit, unsigned used) {
 }
 typedef struct {
     char *id, *call_id, *name, *arguments, *status, *result, *schema;
+    char *resolved_arguments;
     int decision;
     bool is_error;
     ah_effect effect;
     bool approval;
     ah_tool_result_format result_format;
-    uint64_t generation;
+    uint64_t generation, seq;
     bool hidden;
     bool auto_approved;
     bool durable;
@@ -137,6 +138,10 @@ ah_code core_next_operation(ah_engine *, const char *, core_operation *, ah_erro
 ah_code core_close_interrupted_tools(ah_engine *, const char *, ah_error *);
 ah_code core_get_operation(ah_engine *, const char *, const char *, core_operation *, ah_error *);
 void core_operation_free(core_operation *);
+static inline const char *core_execution_args(const core_operation *op) {
+    return op->resolved_arguments ? op->resolved_arguments : op->arguments;
+}
+ah_code core_snapshot_arguments(ah_engine *, const char *, core_operation *, core_tool *, ah_error *);
 ah_code core_normalize_result(ah_engine *, const char *, core_operation *, ah_tool_result *,
                               ah_error *);
 ah_code core_save_result(ah_engine *, const char *, const core_operation *, const char *, bool,
@@ -195,7 +200,7 @@ ah_code core_workspace_authorize(ah_engine *, const char *, const core_operation
                                  const core_tool *, bool *, ah_error *);
 ah_code core_workspace_delegate(ah_engine *, const char *, const char *, yyjson_val *, ah_error *);
 char *core_content_result_view(ah_engine *, const core_operation *, const char *, bool, ah_error *);
-char *core_result_view(ah_engine *, const char *, const char *, bool);
+char *core_result_view(ah_engine *, const char *, const char *, bool, uint64_t);
 char *core_observation_view(ah_engine *, const char *, const core_operation *, const char *, bool,
                             char[65], ah_error *);
 ah_code core_observation_save(ah_engine *, const char *, const char *, const char *, ah_error *);

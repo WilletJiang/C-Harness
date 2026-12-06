@@ -176,8 +176,8 @@ ah_code ah_local_tools_register(ah_local_tools *tools, ah_engine *engine, ah_err
         approval |= tools->checks[i].approval;
     ah_tool definitions[] = {
         {"apply_changes",
-         "Apply non-overlapping exact hunks using base_revision from read_file/find "
-         "(required for coordinated writes). Each old_text must match once. All files are "
+         "Apply non-overlapping exact hunks. Set each file's base_snapshot to the snapshot_ref "
+         "returned by read_file/find for its path. Each old_text must match once. All files are "
          "validated first; per-file writes are atomic, the group is not. Optionally run named host "
          "checks after all edits succeed. On partial/unknown results inspect receipts; never "
          "replay "
@@ -185,7 +185,7 @@ ah_code ah_local_tools_register(ah_local_tools *tools, ah_engine *engine, ah_err
          ah_apply_schema, AH_EFFECT_EXTERNAL, approval, ah_local_apply, tools, false, NULL},
         {"find",
          "Use for workspace path discovery and source search. Set mode=files to list paths, "
-         "or pass query to search UTF-8 text and return merged excerpts with SHA-256 revisions. "
+         "or pass query to search UTF-8 text and return excerpts with an edit snapshot_ref. "
          "Query is literal by default. Set syntax=ere for single-line POSIX extended regular "
          "expressions such as workspace|root (no backreferences). Narrow with path or glob. "
          "Respects .gitignore unless include_ignored=true. Skips symlinks and .git; text search "
@@ -196,14 +196,13 @@ ah_code ah_local_tools_register(ah_local_tools *tools, ah_engine *engine, ah_err
         {"read_file",
          "Read UTF-8 file lines (default 200, max 1000) from offset_line (default 1). "
          "Use next_offset_bytes as offset_bytes for exact continuation, including partial lines. "
-         "Line and byte offsets are mutually exclusive; refuses symlinks. Returns a SHA-256 "
-         "revision "
-         "for files up to 1 MiB. Identical content already visible in context may be referenced; "
+         "Line and byte offsets are mutually exclusive; refuses symlinks. Use the snapshot_ref "
+         "to edit files up to 1 MiB. Identical content already visible in context may be referenced; "
          "set force=true to repeat the content. Group independent reads in one response.",
          ah_read_schema, AH_EFFECT_READ, false, ah_local_read_file, tools, true, NULL},
         {"write_file",
          "Atomically replace a workspace-relative regular file with UTF-8 content; refuses "
-         "symlinks. Supply base_revision from read_file/find, or expect_absent=true to create "
+         "symlinks. Supply base_snapshot from read_file/find snapshot_ref, or expect_absent=true to create "
          "a new file. An expectation is required for coordinated writes.",
          ah_write_schema, AH_EFFECT_WRITE, tools->approve_writes, ah_local_write_file, tools, false,
          NULL},

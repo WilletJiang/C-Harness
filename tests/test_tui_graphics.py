@@ -90,12 +90,14 @@ class StreamingProvider(Provider):
             tools = [{"type": "function_call", "call_id": "find-once", "name": "find",
                       "arguments": '{"mode":"files"}'},
                      {"type": "function_call", "call_id": "discover-once", "name": "discover",
-                      "arguments": '{"query":"workspace-fixture"}'}]
-            tools.extend(
-                {"type": "function_call", "call_id": f"read-{i}", "name": "read_file",
-                 "arguments": json.dumps({"path": path})}
-                for i, path in enumerate((self.fitting_path, self.clipped_path))
-            )
+                      "arguments": '{"query":"workspace-fixture"}'},
+                     {"type": "function_call", "call_id": "read-failed", "name": "read_file",
+                      "arguments": '{"path":"missing-fixture.txt"}'}]
+            tools.insert(0, {"type": "function_call", "call_id": "read-direct", "name": "read_file",
+                             "arguments": json.dumps({"path": self.fitting_path})})
+            script = f"await tools.read_file({json.dumps({'path': self.clipped_path})}); throw new Error('fixture flow failure');"
+            tools.append({"type": "function_call", "call_id": "read-through-flow", "name": "flow",
+                          "arguments": json.dumps({"script": script})})
         else:
             if len(self.server.requests) == 2:
                 self.event({"type": "response.output_text.delta", "delta": self.list_start})
@@ -265,12 +267,16 @@ def exercise_stream_and_model_options(binary):
             assert b"scrollback-block-00" in early
             assert b"**scrollback-block-00" not in early
             assert len(server.requests) == 1
-            spinner = rb"\x1b\[38;5;179m(\xe2[\xa0-\xa3][\x80-\xbf])\x1b\[0m Working"
-            deadline = time.monotonic() + 3
-            while len(set(re.findall(spinner, early))) < 3 and time.monotonic() < deadline:
+            early = early[early.index(b"scrollback-block-16"):]
+            deadline = time.monotonic() + 4
+            while True:
+                visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", early).decode(errors="replace")
+                busy = re.findall(r"  ([·✧✦✶✷]) ([A-Za-z ]+)…[^\r\n]*esc to cancel", visible)
+                if len({star for star, _ in busy}) >= 3 and len({word for _, word in busy}) >= 2:
+                    break
+                assert time.monotonic() < deadline, busy
                 if select.select([master], [], [], .05)[0]:
                     early += os.read(master, 65536)
-            assert len(set(re.findall(spinner, early))) >= 3
             server.release.set()
             partial = receive(master, b"preview-sentinel")
             assert b"**Keep the emphasis**" not in partial
@@ -279,24 +285,27 @@ def exercise_stream_and_model_options(binary):
             assert b"\x1b]8;;" + StreamingProvider.destination.encode() + b"\x1b\\" in before_list
             assert re.search(rb"\x1b\[1m +Keep the emphasis", before_list)
             assert re.search(rb"\x1b\[38;5;179m ?inline symbol", before_list)
-            heading = "● \x1b[0m\x1b[1m2 reads · 1 search · 1 lookup".encode()
-            assert heading in before_list
+            heading = "read · 3".encode()
+            assert heading not in before_list
             server.finish_list.set()
-            final = before_list + receive(master, b"Final answer after the tool")
-            assert b"Final answer after the tool" in final
+            final = before_list + receive(master, b"Ask ah anything")
             assert b"scrollback-block-00" not in final
             assert final.count(heading) == 1 and b"L1-1  5 B" not in final
-            assert final.index(b"Before the tool") < final.index(heading) < final.index(b"Final answer")
+            assert b"Flow failed: " in final and b"fixture flow failure" in final
+            assert "flow ·".encode() not in final and b"await tools." not in final
+            assert final.index(b"Before the tool") < final.index(b"Final answer") < final.index(heading)
             assert b"\x1b[4;38;5;179m\x1b[1m  " + "阅读顺序".encode() in final
-            visible = re.sub(rb"\x1b\]8;;[^\x1b]*\x1b\\|\x1b\[[0-?]*[ -/]*[@-~]", b"", final).decode()
+            visible = re.sub(rb"\x1b\]8;;[^\x1b]*\x1b\\|\x1b\[[0-?]*[ -/]*[@-~]", b"", final).decode(errors="replace")
             assert StreamingProvider.destination not in visible
-            if b"Ctx 50% left" not in final:
-                receive(master, b"Ctx 50% left")
+            assert b"Ctx 50% left" in final
             assert "  7. 先看正文\n\n  8. 再看链接与细节。" in visible.replace("\r", ""), visible[-2400:]
             lines = visible.splitlines()
-            tree = lines.index("  ● 2 reads · 1 search · 1 lookup")
-            assert lines[tree + 1].startswith("  ├─ Read    " + StreamingProvider.fitting_path)
-            assert lines[tree + 2:tree + 4] == ["  ├─ Find    file list", "  └─ Lookup  workspace-fixture"]
+            tree = lines.index("  ● read · 3  " + StreamingProvider.fitting_path + " +1")
+            assert lines[tree + 1].startswith("  └─ ! missing-fixture.txt")
+            assert lines[tree + 1].endswith("not_found")
+            assert lines[tree + 2].startswith("       │ ")
+            assert lines[tree + 3].startswith("  ● find · 1  file list")
+            assert lines[tree + 4].startswith("  ● lookup · 1  workspace-fixture")
             second = next(i for i, line in enumerate(lines) if line.startswith("  8. "))
             assert lines[second + 1].startswith("     中文续行")
             tight = lines.index("  - Tight list A")
@@ -304,11 +313,13 @@ def exercise_stream_and_model_options(binary):
             rules = [line for line in lines if line.startswith("  | | ─")]
             assert rules == ["  | | " + "─" * 83], rules
             os.write(master, b"/history latest\r")
-            detail = receive(master, b"Final answer after the tool")
-            assert re.search(rb"find +\x1b\[0m +mode=files", detail)
-            lines = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", detail).decode().splitlines()
-            paths = [match[1] for line in lines if (match := re.fullmatch(r"  read +(\S+) +L1-1  5 B", line))]
-            assert paths == [StreamingProvider.fitting_path, "界" * 31 + "…"], paths
+            detail = receive(master, b"Ask ah anything")
+            assert "flow ·".encode() not in detail and b"fixture flow failure" in detail
+            lines = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", detail).decode(errors="replace").splitlines()
+            assert any(line.startswith("  └─   mode=files") for line in lines), lines[-30:]
+            reads = [line for line in lines if line.endswith("L1-1  5 B")]
+            assert len(reads) == 2 and StreamingProvider.fitting_path in reads[0], reads
+            assert re.search(r"界+… +L1-1  5 B$", reads[1]), reads
             assert len(server.requests) == 2
             assert session_count() == 1
             for body in server.requests:

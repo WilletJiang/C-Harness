@@ -8,14 +8,14 @@ static ah_code read_operation(ah_engine *e, const char *sid, const char *id, cor
     const char *sql =
         id ? "SELECT "
              "id,call_id,name,arguments,status,effect,approval,result,decision,is_error,"
-             "schema,result_format,COALESCE((SELECT generation FROM operation_work w "
+             "schema,result_format,seq,COALESCE((SELECT generation FROM operation_work w "
              "WHERE w.operation_id=operations.id),0),EXISTS(SELECT 1 FROM work_calls c "
              "WHERE c.operation_id=operations.id),EXISTS(SELECT 1 FROM operation_work w "
              "WHERE w.operation_id=operations.id) "
              "FROM operations WHERE session_id=? AND id=?"
            : "SELECT "
              "id,call_id,name,arguments,status,effect,approval,result,decision,is_error,"
-             "schema,result_format,COALESCE((SELECT generation FROM operation_work w "
+             "schema,result_format,seq,COALESCE((SELECT generation FROM operation_work w "
              "WHERE w.operation_id=operations.id),0),EXISTS(SELECT 1 FROM work_calls c "
              "WHERE c.operation_id=operations.id),EXISTS(SELECT 1 FROM operation_work w "
              "WHERE w.operation_id=operations.id) "
@@ -24,9 +24,9 @@ static ah_code read_operation(ah_engine *e, const char *sid, const char *id, cor
              "c.parent_id IS NOT NULL) ORDER BY seq LIMIT 1";
     if (!e->has_work)
         sql = id ? "SELECT id,call_id,name,arguments,status,effect,approval,result,decision,"
-                   "is_error,schema,result_format FROM operations WHERE session_id=? AND id=?"
+                   "is_error,schema,result_format,seq FROM operations WHERE session_id=? AND id=?"
                  : "SELECT id,call_id,name,arguments,status,effect,approval,result,decision,"
-                   "is_error,schema,result_format FROM operations WHERE session_id=? "
+                   "is_error,schema,result_format,seq FROM operations WHERE session_id=? "
                    "AND status!='done' ORDER BY seq LIMIT 1";
     ah_code rc = core_prepare(e, sql, &s, err);
     if (rc != AH_OK)
@@ -55,10 +55,11 @@ static ah_code read_operation(ah_engine *e, const char *sid, const char *id, cor
     op->decision = sqlite3_column_int(s, 8);
     op->is_error = sqlite3_column_int(s, 9) != 0;
     op->result_format = (ah_tool_result_format)sqlite3_column_int(s, 11);
+    op->seq = (uint64_t)sqlite3_column_int64(s, 12);
     if (e->has_work) {
-        op->generation = (uint64_t)sqlite3_column_int64(s, 12);
-        op->hidden = sqlite3_column_int(s, 13) != 0;
-        op->durable = sqlite3_column_int(s, 14) != 0;
+        op->generation = (uint64_t)sqlite3_column_int64(s, 13);
+        op->hidden = sqlite3_column_int(s, 14) != 0;
+        op->durable = sqlite3_column_int(s, 15) != 0;
     }
     sqlite3_finalize(s);
     if (!op->id || !op->call_id || !op->name || !op->arguments || !op->status ||
@@ -80,6 +81,7 @@ void core_operation_free(core_operation *op) {
     free(op->call_id);
     free(op->name);
     free(op->arguments);
+    free(op->resolved_arguments);
     free(op->status);
     free(op->result);
     free(op->schema);

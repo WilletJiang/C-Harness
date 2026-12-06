@@ -208,14 +208,58 @@ static bool matches_type(yyjson_val *type, yyjson_val *v) {
            (yyjson_is_real(v) && floor(yyjson_get_real(v)) == yyjson_get_real(v));
 }
 
-static bool within(yyjson_val *schema, const char *low, const char *high, long double n) {
-    yyjson_val *min = yyjson_obj_get(schema, low), *max = yyjson_obj_get(schema, high);
-    return (!min || n >= number(min)) && (!max || n <= number(max));
+static bool invalid(ah_error *error, const char *path, const char *rule) {
+    ah_fail(error, AH_INVALID, "%s: %s", path, rule);
+    return false;
 }
 
-static bool validate(yyjson_val *schema, yyjson_val *v, unsigned depth) {
-    if (depth > SCHEMA_DEPTH || !matches_type(yyjson_obj_get(schema, "type"), v))
+static bool bound(yyjson_val *schema, yyjson_val *v, const char *key, bool min,
+                  const char *path, ah_error *error) {
+    yyjson_val *limit = yyjson_obj_get(schema, key);
+    if (!limit)
+        return true;
+    int order = compare_numbers(v, limit);
+    if (min ? order >= 0 : order <= 0)
+        return true;
+    char *text = yyjson_val_write(limit, 0, NULL);
+    ah_fail(error, AH_INVALID, "%s: %s is %s", path, key, text ? text : "out of range");
+    free(text);
+    return false;
+}
+
+static bool size_bounds(yyjson_val *schema, size_t size, const char *low, const char *high,
+                        const char *path, ah_error *error) {
+    yyjson_val *min = yyjson_obj_get(schema, low), *max = yyjson_obj_get(schema, high);
+    const char *key = min && size < yyjson_get_uint(min) ? low
+                    : max && size > yyjson_get_uint(max) ? high : NULL;
+    if (!key)
+        return true;
+    ah_fail(error, AH_INVALID, "%s: %s is %llu (got %zu)", path, key,
+            (unsigned long long)yyjson_get_uint(yyjson_obj_get(schema, key)), size);
+    return false;
+}
+
+static void property_path(char *out, size_t size, const char *path, yyjson_val *key) {
+    const char *name = yyjson_get_str(key);
+    if (*name && strlen(name) == yyjson_get_len(key) &&
+        strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == strlen(name))
+        snprintf(out, size, "%s.%s", path, name);
+    else {
+        char *text = yyjson_val_write(key, YYJSON_WRITE_ESCAPE_UNICODE, NULL);
+        snprintf(out, size, "%s[%s]", path, text ? text : "?");
+        free(text);
+    }
+}
+
+static bool validate(yyjson_val *schema, yyjson_val *v, unsigned depth, const char *path,
+                     ah_error *error) {
+    yyjson_val *type = yyjson_obj_get(schema, "type");
+    if (depth > SCHEMA_DEPTH)
+        return invalid(error, path, "maximum schema depth exceeded");
+    if (!matches_type(type, v)) {
+        ah_fail(error, AH_INVALID, "%s: expected %s", path, yyjson_get_str(type));
         return false;
+    }
     yyjson_val *choices = yyjson_obj_get(schema, "enum");
     if (choices) {
         size_t i, n;
@@ -223,35 +267,46 @@ static bool validate(yyjson_val *schema, yyjson_val *v, unsigned depth) {
         bool found = false;
         yyjson_arr_foreach(choices, i, n, choice) if (equal_values(choice, v)) found = true;
         if (!found)
-            return false;
+            return invalid(error, path, "value is not among the allowed choices");
     }
     if (yyjson_is_obj(v)) {
         yyjson_val *required = yyjson_obj_get(schema, "required");
         size_t i, n;
         yyjson_val *key;
-        yyjson_arr_foreach(
-            required, i, n,
-            key) if (!yyjson_obj_getn(v, yyjson_get_str(key), yyjson_get_len(key))) return false;
+        char child_path[AH_ERROR_CAP / 2];
+        yyjson_arr_foreach(required, i, n, key) {
+            if (!yyjson_obj_getn(v, yyjson_get_str(key), yyjson_get_len(key))) {
+                property_path(child_path, sizeof(child_path), path, key);
+                return invalid(error, child_path, "required field is missing");
+            }
+        }
         yyjson_val *properties = yyjson_obj_get(schema, "properties");
         yyjson_val *additional = yyjson_obj_get(schema, "additionalProperties");
         yyjson_obj_iter it = yyjson_obj_iter_with(v);
         while ((key = yyjson_obj_iter_next(&it))) {
             yyjson_val *child =
                 yyjson_obj_getn(properties, yyjson_get_str(key), yyjson_get_len(key));
-            if (child) {
-                if (!validate(child, yyjson_obj_iter_get_val(key), depth + 1))
-                    return false;
-            } else if (additional && !yyjson_get_bool(additional))
+            if (!child && (!additional || yyjson_get_bool(additional)))
+                continue;
+            property_path(child_path, sizeof(child_path), path, key);
+            if (!child)
+                return invalid(error, child_path, "unknown field");
+            if (!validate(child, yyjson_obj_iter_get_val(key), depth + 1, child_path, error))
                 return false;
         }
     } else if (yyjson_is_arr(v)) {
-        if (!within(schema, "minItems", "maxItems", yyjson_arr_size(v)))
+        if (!size_bounds(schema, yyjson_arr_size(v), "minItems", "maxItems", path, error))
             return false;
         yyjson_val *items = yyjson_obj_get(schema, "items");
         if (items) {
             size_t i, n;
             yyjson_val *entry;
-            yyjson_arr_foreach(v, i, n, entry) if (!validate(items, entry, depth + 1)) return false;
+            char item_path[AH_ERROR_CAP / 2];
+            yyjson_arr_foreach(v, i, n, entry) {
+                snprintf(item_path, sizeof(item_path), "%s[%zu]", path, i);
+                if (!validate(items, entry, depth + 1, item_path, error))
+                    return false;
+            }
         }
     } else if (yyjson_is_str(v)) {
         size_t count = 0, length = yyjson_get_len(v);
@@ -259,13 +314,10 @@ static bool validate(yyjson_val *schema, yyjson_val *v, unsigned depth) {
         for (size_t i = 0; i < length; ++i)
             if ((s[i] & 0xc0) != 0x80)
                 ++count;
-        if (!within(schema, "minLength", "maxLength", count))
-            return false;
+        return size_bounds(schema, count, "minLength", "maxLength", path, error);
     } else if (yyjson_is_num(v)) {
-        yyjson_val *min = yyjson_obj_get(schema, "minimum"),
-                   *max = yyjson_obj_get(schema, "maximum");
-        if ((min && compare_numbers(v, min) < 0) || (max && compare_numbers(v, max) > 0))
-            return false;
+        return bound(schema, v, "minimum", true, path, error) &&
+               bound(schema, v, "maximum", false, path, error);
     }
     return true;
 }
@@ -297,14 +349,14 @@ ah_code ah_schema_parse(const char *schema_json, const char *value_json, yyjson_
                         check_schema(yyjson_doc_get_root(schema), 0);
     bool valid_value = value && unambiguous(yyjson_doc_get_root(value), 0, &value_budget);
     bool accepted = valid_schema && valid_value &&
-                    validate(yyjson_doc_get_root(schema), yyjson_doc_get_root(value), 0);
+                    validate(yyjson_doc_get_root(schema), yyjson_doc_get_root(value), 0, "$", error);
     yyjson_doc_free(schema);
     if (!accepted) {
         yyjson_doc_free(value);
-        return ah_fail(error, AH_INVALID, "%s",
-                       !valid_schema  ? "Unsupported or invalid JSON schema"
-                       : !valid_value ? "Invalid, ambiguous, or excessive JSON value"
-                                      : "Tool arguments do not match schema");
+        if (valid_schema && valid_value)
+            return AH_INVALID;
+        return ah_fail(error, AH_INVALID, "%s", !valid_schema ? "Unsupported or invalid JSON schema"
+                             : "Invalid, ambiguous, or excessive JSON value");
     }
     *parsed = value;
     ah_error_clear(error);

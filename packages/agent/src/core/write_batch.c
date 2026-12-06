@@ -28,7 +28,7 @@ static char *target(const core_tool *tool, const core_operation *op) {
     ah_local_tools *local = tool->tool.context;
     bool valid = path && strlen(path) == yyjson_get_len(yyjson_obj_get(entry, "path")) &&
                  strcmp(path, ".") && workspace_valid_path(local->workspace_fd, path) &&
-                 (yyjson_obj_get(entry, "base_revision") ||
+                 (yyjson_obj_get(entry, "base_revision") || yyjson_obj_get(entry, "base_snapshot") ||
                   yyjson_is_true(yyjson_obj_get(entry, "expect_absent")));
     char *copy = valid ? ah_strdup(path) : NULL;
     yyjson_doc_free(args);
@@ -145,7 +145,8 @@ ah_code core_write_batch(ah_engine *e, core_session *session, const core_operati
             strcmp(op->status, "approval"))
             break;
         paths[n] = target(tool, op);
-        if (!paths[n])
+        ah_error snapshot_error = {0};
+        if (!paths[n] || core_snapshot_arguments(e, session->id, op, tool, &snapshot_error) != AH_OK)
             break;
         ah_local_tools *local = tool->tool.context;
         if (workspace && workspace != local)

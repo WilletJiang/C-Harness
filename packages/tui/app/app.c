@@ -75,7 +75,7 @@ static void detect_workspace(tui_app *app) {
     }
 }
 
-static void sync_status(tui_app *app) {
+static void sync_status(tui_app *app, uint64_t now) {
     app->status.model = app->model;
     bool auto_approve = ah_local_tools_auto_approve(app->cli->local_tools);
     const char *mode = app->approve_all ? "yolo" : auto_approve ? "auto" : "";
@@ -96,6 +96,8 @@ static void sync_status(tui_app *app) {
     app->status.busy =
         app->running && (!child || !strcmp(app->state, "running") || !strcmp(app->state, "ready") ||
                          !strcmp(app->state, "waiting_agents"));
+    app->status.steering = app->running && !app->stopping && !child &&
+                           ah_steering_ready(app->cli->engine, app->session, app->turn);
     app->status.state = app->state;
     app->status.cwd = app->cwd;
     app->status.branch = app->branch;
@@ -111,6 +113,8 @@ static void sync_status(tui_app *app) {
     app->status.context_pressure = used >= trigger;
     app->status.notice = !app->notice[0] && !app->running && !strcmp(app->state, "outcome_unknown")
                              ? "Tool result unconfirmed. Send a new message." : app->notice;
+    if (!*app->status.notice && now < app->queue_feedback_until)
+        app->status.notice = app->queue_feedback;
     app->status.image_name = app->image_name;
     app->status.replying = app->reply_operation[0] != '\0';
     pthread_mutex_lock(&app->preview_lock);
@@ -125,7 +129,7 @@ static void sync_status(tui_app *app) {
     app->status.has_pending = app->pending_status[0] != 0;
     app->pending_card = (tui_pending_card){
         .active = app->pending_status[0] != 0 && strcmp(app->queued_operation, app->operation) &&
-                  (!app->running || child || !app->pending_background),
+                  (!app->running || !app->pending_background || app->status.replying),
         .kind = app->pending_status,
         .operation = app->operation,
         .tool = app->pending_tool,
@@ -172,7 +176,8 @@ bool tui_start_run(tui_app *app, ah_error *error) {
     app->active_tools = 0;
     snprintf(app->state, sizeof(app->state), "running");
     app->status.notice_error = false;
-    app->running = app->status.busy = app->status.steering = true;
+    app->stopping = false;
+    app->running = app->status.busy = true;
     return true;
 }
 
@@ -183,10 +188,12 @@ static void finish_run(tui_app *app) {
     app->active_tools = 0;
     tui_stream_abort(app, "Response interrupted");
     tui_stream_free(app);
-    tui_activity_flush(app);
     ah_error error = {0};
     ah_code code = tui_snapshot(app, app->session, false, &error);
+    if (app->run_code != AH_OK || code != AH_OK || strncmp(app->state, "waiting_", 8))
+        tui_activity_flush(app);
     app->queued_operation[0] = 0;
+    app->queue_feedback_until = 0;
     if (app->run_code == AH_AUTH && app->chatgpt && !app->network_permission_denied) {
         app->has_token = false;
         tui_auth_open(app, false);
@@ -233,7 +240,7 @@ static bool terminal_loop(tui_app *app) {
         tui_stream_render(app);
         tui_resume_yolo(app);
         tui_ask_maybe_open(app);
-        sync_status(app);
+        sync_status(app, now);
         tui_frame frame;
         if (!tui_view_frame(app->view, &app->status, app->cols, app->rows, now, &frame))
             return false;
@@ -243,6 +250,8 @@ static bool terminal_loop(tui_app *app) {
         int timeout = minimum_timeout(tui_view_timeout(&app->status, now),
                                       tui_input_timeout(&app->input, now));
         timeout = minimum_timeout(timeout, history_wait);
+        if (now < app->queue_feedback_until)
+            timeout = minimum_timeout(timeout, (int)(app->queue_feedback_until - now));
         if (app->refresh_events)
             timeout = minimum_timeout(timeout, 20);
         ready[3].fd = app->oauth_fd;
@@ -259,6 +268,10 @@ static bool terminal_loop(tui_app *app) {
             drain_wake(app->wake[0]);
             app->refresh_events |= atomic_exchange(&app->journal_dirty, false);
         }
+        bool was_running = app->running;
+        unsigned was_turn = app->turn;
+        char old_operation[AH_ID_CAP];
+        memcpy(old_operation, app->operation, sizeof(old_operation));
         if (app->refresh_events)
             tui_refresh(app);
         if (app->catalog_loading && atomic_load(&app->worker_done))
@@ -266,7 +279,9 @@ static bool terminal_loop(tui_app *app) {
         if (app->running && !app->refresh_events && atomic_load(&app->worker_done))
             finish_run(app);
         now = ah_now_ms();
-        sync_status(app);
+        sync_status(app, now);
+        app->input_route_changed = was_running != app->running || was_turn != app->turn ||
+                                   strcmp(old_operation, app->operation);
         tui_input_expire(&app->input, now, tui_handle_key, app);
         if (ready[0].revents & POLLIN) {
             char bytes[4096];
@@ -278,6 +293,7 @@ static bool terminal_loop(tui_app *app) {
         } else if (ready[0].revents) {
             break;
         }
+        app->input_route_changed = false;
     }
     return true;
 }
@@ -416,6 +432,7 @@ done:
     if (app.wake[1] >= 0)
         close(app.wake[1]);
     free(app.input.pasted);
+    free(app.receipts.rows);
     tui_view_destroy(app.view);
     ah_reader_close(app.reader);
     pthread_mutex_destroy(&app.preview_lock);

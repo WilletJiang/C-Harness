@@ -1,5 +1,6 @@
 #include "app.h"
 #include "tui/render/markup.h"
+#include <stdlib.h>
 #include <string.h>
 
 #define T_RST "\033[0m"
@@ -9,13 +10,12 @@
 #define T_RED "\033[38;5;167m"
 #define T_RAIL "\033[38;5;244m"
 
-static const struct {
-    const char *one, *many, *verb;
-} activity_names[TUI_ACTIVITY_KINDS] = {
-    [TUI_READS] = {"read", "reads", "Read"},
-    [TUI_SEARCHES] = {"search", "searches", "Find"},
-    [TUI_WEB_SEARCHES] = {NULL, NULL, "Web"},
-    [TUI_LOOKUPS] = {"lookup", "lookups", "Lookup"},
+enum { RECEIPT_WIDTH = 100, SUBJECT_WIDTH = 48, GUTTER = 7 };
+
+struct tui_receipt_row {
+    char verb[96], subject[PREVIEW_BYTES + 1];
+    tui_tool_receipt info;
+    bool warning, expanded, shown;
 };
 
 const char *tui_tool_verb(const char *name) {
@@ -30,16 +30,18 @@ const char *tui_tool_verb(const char *name) {
     if (!strcmp(name, "exec"))
         return "run";
     if (!strcmp(name, "web_run"))
-        return "search";
+        return "web";
     if (!strcmp(name, "run_checks"))
         return "check";
     if (!strcmp(name, "view_image"))
         return "view";
+    if (!strcmp(name, "discover") || !strcmp(name, "recall") || !strcmp(name, "read_result"))
+        return "lookup";
     return name;
 }
 
 static size_t print_clipped(const char *s, size_t max_columns) {
-    if (!s || !*s || !max_columns)
+    if (!*s || !max_columns)
         return 0;
     size_t len = strlen(s);
     size_t columns = tui_markup_width(s, len);
@@ -57,212 +59,144 @@ static size_t print_clipped(const char *s, size_t max_columns) {
         shown += width;
     }
     tui_safe_text(stdout, s, cut);
-    fputs("\xe2\x80\xa6", stdout);
+    fputs("…", stdout);
     return shown + 1;
 }
 
-static void print_tool_detail(const char *text, size_t budget, bool is_error) {
-    fputs("    " T_DIM "\xe2\x94\x82 " T_RST, stdout);
-    fputs(is_error ? T_RED : T_DIM, stdout);
-    print_clipped(text, budget);
+static void print_tool_detail(const char *text, size_t room, const char *tone) {
+    fputs("       " T_RAIL "│ ", stdout);
+    fputs(tone, stdout);
+    print_clipped(text, room - 2);
     fputs(T_RST "\n", stdout);
 }
 
-static void print_tool_receipt(tui_app *app, const char *name, const char *summary,
-                               const tui_tool_receipt *info, const char *badge, bool is_muted,
-                               bool compact) {
-    tui_block_begin(app, TUI_BLOCK_TOOL);
-    unsigned cols = app->cols ? app->cols : 80;
-    if (compact && cols > 96)
-        cols = 96;
-    const char *verb = tui_tool_verb(name);
-    size_t vlen = strlen(verb);
-    size_t blen = badge ? strlen(badge) : 0;
-    size_t mlen = info->metric[0] ? strlen(info->metric) : 0;
-    size_t verb_width = tui_markup_width(verb, vlen);
-    size_t verb_col = verb_width > 6 ? verb_width : 6;
-    size_t metric_width = tui_markup_width(info->metric, mlen);
-    size_t badge_width = blen ? 3 + tui_markup_width(badge, blen) : 0;
-    size_t label_width = summary && *summary ? tui_markup_width(summary, strlen(summary)) : 0;
-    size_t header_width = verb_col + label_width + metric_width + badge_width + 14;
-    bool diagnostic = info->is_error && !info->command && mlen &&
-                      (metric_width > cols / 3 || header_width > cols);
-    size_t right = (diagnostic ? 0 : metric_width) + badge_width;
-    size_t reserved = verb_col + right + 8;
-    size_t room = cols > reserved ? cols - reserved : 0;
-    size_t budget = room > 6 ? room - 6 : room;
-    size_t shown = 0;
-
-    if (info->is_error)
-        fputs(T_RED "! " T_RST, stdout);
-    else if (is_muted)
-        fputs(T_AMBER "- " T_RST, stdout);
-    else
-        fputs("  ", stdout);
-
-    fputs(info->is_error ? T_RED : T_DIM, stdout);
-    tui_safe_text(stdout, verb, vlen);
-    for (size_t pad = verb_width; pad < verb_col; ++pad)
-        fputc(' ', stdout);
-
-    if (summary && *summary && budget) {
-        fputs(T_RST "  ", stdout);
-        shown = print_clipped(summary, budget);
-    }
-    if (mlen && !diagnostic) {
-        fputs(T_RST "   ", stdout);
-        size_t alignment = info->is_error && budget > 64 ? 64 : budget;
-        for (size_t pad = shown; pad < alignment && room > 6; ++pad)
-            fputc(' ', stdout);
-        fputs(info->is_error ? T_RED : T_DIM, stdout);
-        tui_safe_text(stdout, info->metric, mlen);
-    }
-    if (blen) {
-        fputs(T_RST "   " T_AMBER, stdout);
-        tui_safe_text(stdout, badge, blen);
-    }
-    fputs(T_RST "\n", stdout);
-
-    size_t line_budget = cols > 12 ? cols - 12 : 1;
-    if (diagnostic)
-        print_tool_detail(info->metric, line_budget, true);
-    if (info->tail_count && info->total_lines > info->tail_count)
-        fprintf(stdout, "    " T_DIM "\xe2\x94\x82 \xe2\x80\xa6 +%zu lines" T_RST "\n",
-                info->total_lines - info->tail_count);
-    for (unsigned i = 0; i < info->tail_count; ++i)
-        print_tool_detail(info->tail[i], line_budget, info->is_error);
-    fflush(stdout);
-}
-
-static bool activity_kind(const char *name, tui_activity_kind *kind) {
-    if (!strcmp(name, "read_file")) {
-        *kind = TUI_READS;
-    } else if (!strcmp(name, "find")) {
-        *kind = TUI_SEARCHES;
-    } else if (!strcmp(name, "web_run")) {
-        *kind = TUI_WEB_SEARCHES;
-    } else if (!strcmp(name, "discover") || !strcmp(name, "recall") ||
-               !strcmp(name, "read_result")) {
-        *kind = TUI_LOOKUPS;
+static void print_row(const tui_receipt_row *row, size_t cols, bool last) {
+    const tui_tool_receipt *info = &row->info;
+    const char *tone = info->is_error ? T_RED : row->warning ? T_AMBER : T_DIM;
+    size_t room = cols - GUTTER;
+    size_t subject = room > 72 ? SUBJECT_WIDTH : room * 2 / 3;
+    size_t result = room > subject + 2 ? room - subject - 2 : 0;
+    bool diagnostic = info->metric[0] &&
+                      (!result || (info->is_error && !info->command &&
+                                   tui_markup_width(info->metric, strlen(info->metric)) > result));
+    fputs(last ? "  " T_RAIL "└─ " T_RST : "  " T_RAIL "├─ " T_RST, stdout);
+    fputs(tone, stdout);
+    fputs(info->is_error || row->warning ? "! " : "  ", stdout);
+    fputs(T_RST, stdout);
+    if (info->metric[0] && !diagnostic) {
+        size_t shown = print_clipped(row->subject, subject);
+        fprintf(stdout, "%*s", (int)(subject + 2 - shown), "");
+        fputs(tone, stdout);
+        print_clipped(info->metric, result);
     } else {
-        return false;
+        print_clipped(row->subject, room);
     }
-    return true;
-}
-
-static const char *activity_sample(tui_activity_kind kind, const char *name, const char *text) {
-    if (kind == TUI_READS) {
-        const char *leaf = strrchr(text, '/');
-        return leaf && leaf[1] ? leaf + 1 : text;
-    }
-    if (!strcmp(name, "read_result"))
-        return "tool result";
-    if (!strcmp(name, "find") && !strcmp(text, "mode=files"))
-        return "file list";
-    return text;
-}
-
-static void collect(tui_activity *activity, const char *text) {
-    ++activity->count;
-    if (!*text || activity->examples == sizeof(activity->sample) / sizeof(*activity->sample))
+    fputs(T_RST "\n", stdout);
+    if (room <= 2)
         return;
-    char preview[sizeof(*activity->sample)];
-    size_t size = strlen(text), cut = size;
-    if (cut >= sizeof(preview)) {
-        cut = sizeof(preview) - sizeof("…");
-        while ((unsigned char)text[cut] >= 0x80 && (unsigned char)text[cut] < 0xc0)
-            --cut;
+    if (diagnostic)
+        print_tool_detail(info->metric, room, tone);
+    if (info->tail_count && info->total_lines > info->tail_count) {
+        char text[48];
+        snprintf(text, sizeof(text), "… +%zu lines", info->total_lines - info->tail_count);
+        print_tool_detail(text, room, T_DIM);
     }
-    snprintf(preview, sizeof(preview), "%.*s%s", (int)cut, text, cut < size ? "…" : "");
-    for (size_t i = 0; i < activity->examples; ++i)
-        if (!strcmp(activity->sample[i], preview))
-            return;
-    strcpy(activity->sample[activity->examples++], preview);
+    for (unsigned i = 0; i < info->tail_count; ++i)
+        print_tool_detail(info->tail[i], room, tone);
+}
+
+static void print_preview(const tui_receipt_row *first, const tui_receipt_row *second,
+                          size_t count, size_t room) {
+    char suffix[48];
+    size_t shown = 1;
+    if (second) {
+        size_t width = tui_markup_width(first->subject, strlen(first->subject)) +
+                       tui_markup_width(second->subject, strlen(second->subject));
+        int rest = count > 2 ? snprintf(suffix, sizeof(suffix), " +%zu", count - 2) : 0;
+        if (width + (size_t)rest + 4 <= room)
+            shown = 2;
+    }
+    if (count > shown)
+        snprintf(suffix, sizeof(suffix), " +%zu", count - shown);
+    else if (count == 1)
+        snprintf(suffix, sizeof(suffix), "%s%.40s", *first->info.metric ? "  " : "",
+                 first->info.metric);
+    else
+        suffix[0] = 0;
+    size_t tail = tui_markup_width(suffix, strlen(suffix));
+    if (room <= 2 || (count > 1 && tail + 2 >= room))
+        return;
+    fputs("  " T_DIM, stdout);
+    room -= 2;
+    if (tail >= room) {
+        tail = 0;
+        suffix[0] = 0;
+    }
+    size_t used = print_clipped(first->subject, room - tail);
+    if (shown == 2) {
+        fputs(", ", stdout);
+        print_clipped(second->subject, room - tail - used - 2);
+    }
+    tui_safe_text(stdout, suffix, strlen(suffix));
+}
+
+static void print_batch(tui_app *app, tui_receipt_row *rows, size_t count) {
+    tui_block_begin(app, TUI_BLOCK_TOOL);
+    size_t cols = app->cols > 1 ? app->cols - 1 : 1;
+    if (cols > RECEIPT_WIDTH)
+        cols = RECEIPT_WIDTH;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i].shown)
+            continue;
+        size_t expanded = 0, compact = 0;
+        const tui_receipt_row *first = NULL, *second = NULL;
+        for (size_t j = i; j < count; ++j) {
+            tui_receipt_row *row = &rows[j];
+            if (strcmp(rows[i].verb, row->verb))
+                continue;
+            row->shown = true;
+            if (row->expanded) {
+                ++expanded;
+                continue;
+            }
+            ++compact;
+            if (!first)
+                first = row;
+            else if (!second && strcmp(first->subject, row->subject))
+                second = row;
+        }
+        char title[128];
+        snprintf(title, sizeof(title), "%s · %zu", rows[i].verb, compact + expanded);
+        size_t room = cols > 4 ? cols - 4 : cols;
+        if (cols > 4)
+            fputs("  " T_AMBER "● " T_RST T_BOLD, stdout);
+        size_t used = print_clipped(title, room);
+        if (first)
+            print_preview(first, second, compact, room - used);
+        fputs(T_RST "\n", stdout);
+        if (cols <= GUTTER)
+            continue;
+        for (size_t j = i; expanded && j < count; ++j) {
+            if (rows[j].expanded && !strcmp(rows[i].verb, rows[j].verb))
+                print_row(&rows[j], cols, --expanded == 0);
+        }
+    }
+    fflush(stdout);
 }
 
 void tui_activity_heading(const tui_app *app, char *text, size_t size) {
-    if (!size)
-        return;
-    text[0] = 0;
-    size_t used = 0;
-    for (size_t i = 0; i < TUI_ACTIVITY_KINDS; ++i) {
-        if (i == TUI_WEB_SEARCHES)
-            continue;
-        size_t count = app->activity[i].count;
-        if (i == TUI_SEARCHES)
-            count += app->activity[TUI_WEB_SEARCHES].count;
-        if (!count)
-            continue;
-        int n = snprintf(text + used, size - used, "%s%zu %s", used ? " · " : "", count,
-                         count == 1 ? activity_names[i].one : activity_names[i].many);
-        if (n < 0 || (size_t)n >= size - used)
-            return;
-        used += (size_t)n;
-    }
-}
-
-static void print_samples(const tui_activity *activity, size_t columns) {
-    size_t widths[sizeof(activity->sample) / sizeof(*activity->sample) + 1] = {0};
-    for (size_t i = 0; i < activity->examples; ++i) {
-        const char *sample = activity->sample[i];
-        widths[i + 1] = widths[i] + (i ? 2 : 0) + tui_markup_width(sample, strlen(sample));
-    }
-    size_t shown = activity->examples, suffix_width = 0;
-    char suffix[32] = "";
-    for (;;) {
-        size_t hidden = activity->count - shown;
-        if (hidden)
-            suffix_width = (size_t)snprintf(suffix, sizeof(suffix), "%s+%zu", shown ? "  " : "", hidden);
-        if (shown <= 1 || widths[shown] + suffix_width <= columns)
-            break;
-        --shown;
-    }
-    if (shown && suffix_width >= columns) {
-        print_clipped(activity->sample[0], columns);
-        return;
-    }
-    for (size_t i = 0; i < shown; ++i) {
-        if (i)
-            fputs(", ", stdout);
-        print_clipped(activity->sample[i], columns - suffix_width);
-    }
-    print_clipped(suffix, columns);
+    size_t count = app->receipts.count;
+    if (count)
+        snprintf(text, size, "%zu tool %s", count, count == 1 ? "call" : "calls");
+    else if (size)
+        text[0] = 0;
 }
 
 void tui_activity_flush(tui_app *app) {
-    char heading[96];
-    tui_activity_heading(app, heading, sizeof(heading));
-    if (!heading[0])
-        return;
-    size_t cols = app->cols > 1 ? app->cols - 1 : 1;
-    if (cols > 112)
-        cols = 112;
-    size_t last = 0;
-    for (size_t i = 0; i < TUI_ACTIVITY_KINDS; ++i)
-        if (app->activity[i].count)
-            last = i;
-    tui_block_begin(app, TUI_BLOCK_ACTIVITY);
-    if (cols > 4) {
-        fputs("  " T_AMBER "● " T_RST T_BOLD, stdout);
-        print_clipped(heading, cols - 4);
-        fputs(T_RST "\n", stdout);
-        for (size_t i = 0; cols > 5 && i <= last; ++i) {
-            if (!app->activity[i].count)
-                continue;
-            fputs(i == last ? "  " T_RAIL "└─ " T_RST : "  " T_RAIL "├─ " T_RST, stdout);
-            size_t shown = print_clipped(activity_names[i].verb, cols - 5);
-            if (cols > 13 && (app->activity[i].examples || app->activity[i].count > 1)) {
-                fprintf(stdout, "%*s" T_DIM, (int)(8 - shown), "");
-                print_samples(&app->activity[i], cols - 13);
-            }
-            fputs(T_RST "\n", stdout);
-        }
-    } else {
-        print_clipped(heading, cols);
-        fputc('\n', stdout);
-    }
-    memset(app->activity, 0, sizeof(app->activity));
-    fflush(stdout);
+    tui_receipt_batch *batch = &app->receipts;
+    if (batch->count)
+        print_batch(app, batch->rows, batch->count);
+    batch->count = 0;
 }
 
 static const char *command_summary(const char *summary, char text[64]) {
@@ -285,22 +219,42 @@ static const char *command_summary(const char *summary, char text[64]) {
 
 void tui_present_tool(tui_app *app, const char *name, const char *summary,
                       const tui_tool_receipt *info, const char *badge, bool detailed, bool settled) {
-    bool compact = settled && !detailed && !info->is_error;
-    tui_activity_kind kind;
-    if (compact && activity_kind(name, &kind)) {
-        collect(&app->activity[kind], activity_sample(kind, name, summary));
-        return;
+    tui_receipt_row row = {.info = *info, .warning = *badge != 0,
+                           .expanded = detailed || !settled || info->is_error || *badge};
+    const char *verb = tui_tool_verb(name);
+    char command[64];
+    if (*badge)
+        snprintf(row.info.metric, sizeof(row.info.metric), "%s", badge);
+    if (!row.expanded) {
+        if (info->command) {
+            row.info.tail_count = 0;
+            row.info.metric[0] = 0;
+            if (info->total_lines)
+                snprintf(row.info.metric, sizeof(row.info.metric), "%zu %s of output",
+                         info->total_lines, info->total_lines == 1 ? "line" : "lines");
+            summary = command_summary(summary, command);
+        } else if (!strcmp(verb, "read")) {
+            row.info.metric[0] = 0;
+        } else if (!strcmp(verb, "find") && !strcmp(summary, "mode=files")) {
+            summary = "file list";
+        } else if (!strcmp(name, "read_result")) {
+            summary = "tool result";
+        }
     }
-    if (compact && info->command) {
-        tui_tool_receipt line = *info;
-        line.tail_count = 0;
-        line.metric[0] = 0;
-        if (info->total_lines)
-            snprintf(line.metric, sizeof(line.metric), "%zu %s", info->total_lines,
-                     info->total_lines == 1 ? "line of output" : "lines of output");
-        char title[64];
-        print_tool_receipt(app, name, command_summary(summary, title), &line, badge, false, true);
-    } else {
-        print_tool_receipt(app, name, summary, info, badge, *badge != 0, false);
+    snprintf(row.verb, sizeof(row.verb), "%s", verb);
+    snprintf(row.subject, sizeof(row.subject), "%s", *summary ? summary : "—");
+    tui_receipt_batch *batch = &app->receipts;
+    if (batch->count == batch->capacity) {
+        size_t capacity = batch->capacity ? batch->capacity * 2 : 8;
+        tui_receipt_row *rows = batch->capacity <= SIZE_MAX / 2 / sizeof(row)
+                                    ? realloc(batch->rows, capacity * sizeof(row)) : NULL;
+        if (!rows) {
+            tui_activity_flush(app);
+            print_batch(app, &row, 1);
+            return;
+        }
+        batch->rows = rows;
+        batch->capacity = capacity;
     }
+    batch->rows[batch->count++] = row;
 }

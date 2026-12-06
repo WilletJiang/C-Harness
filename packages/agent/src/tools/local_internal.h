@@ -83,8 +83,12 @@ typedef struct {
     char *text;
     size_t length;
 } ah_edit_text;
+typedef struct {
+    const char *kind, *message;
+    size_t edit, overlapping_edit;
+} ah_edit_conflict;
 ah_code ah_local_edit(const ah_edit_text *, yyjson_val *, const ah_tool_call *, ah_edit_text *,
-                      const char **conflict, ah_error *);
+                      ah_edit_conflict *, ah_error *);
 ah_code ah_local_apply(void *, const ah_tool_call *, ah_tool_result *, ah_error *);
 extern const char ah_apply_schema[];
 extern const char ah_checks_schema[];

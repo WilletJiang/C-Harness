@@ -194,7 +194,7 @@ static bool render_ask_picker(tui_view *v, const tui_picker *p, unsigned cols, u
         }
     }
     if (ok && footer && lines < budget) {
-        static const char help[] = "↑↓ choose   Enter reply   Esc type";
+        static const char help[] = "↑↓ choose   Enter reply   Esc later";
         ok = view_newline(out, &lines) && view_buf_puts(out, "  " S_DIM) &&
              view_emit_line(out, help, sizeof(help) - 1, inner, NULL) && view_buf_puts(out, S_RST);
     }

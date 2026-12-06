@@ -22,8 +22,7 @@ typedef enum {
 } tui_pick_kind;
 
 typedef enum {
-    TUI_BLOCK_NONE, TUI_BLOCK_USER, TUI_BLOCK_TOOL, TUI_BLOCK_ACTIVITY, TUI_BLOCK_ASSISTANT,
-    TUI_BLOCK_NOTE
+    TUI_BLOCK_NONE, TUI_BLOCK_USER, TUI_BLOCK_TOOL, TUI_BLOCK_ASSISTANT, TUI_BLOCK_NOTE
 } tui_block_kind;
 
 typedef struct {
@@ -34,14 +33,11 @@ typedef struct {
     size_t total_lines;
 } tui_tool_receipt;
 
-typedef enum {
-    TUI_READS, TUI_SEARCHES, TUI_WEB_SEARCHES, TUI_LOOKUPS, TUI_ACTIVITY_KINDS
-} tui_activity_kind;
-
+typedef struct tui_receipt_row tui_receipt_row;
 typedef struct {
-    size_t count, examples;
-    char sample[3][112];
-} tui_activity;
+    tui_receipt_row *rows;
+    size_t count, capacity;
+} tui_receipt_batch;
 
 typedef struct {
     char id[AH_ID_CAP];
@@ -76,7 +72,6 @@ typedef struct {
     char ask_seen[AH_ID_CAP];
     char image_id[AH_ARTIFACT_ID_CAP], image_name[256];
     struct content_blob *draft_image;
-    bool pending_ask;
     char *ask_prompt;
     char model[257], default_model[257], endpoint[512], cwd[256], branch[128];
     char chosen_model[257], model_picker_subtitle[320];
@@ -87,12 +82,14 @@ typedef struct {
     bool has_token, endpoint_explicit, allow_loopback_http, chatgpt;
     const char *instructions;
     char notice[768], preview[PREVIEW_BYTES];
+    const char *queue_feedback;
+    uint64_t queue_feedback_until;
     char state[48], pending_status[24], pending_tool[96], pending_summary[512];
     char reply_operation[AH_ID_CAP];
-    bool pending_background;
+    bool pending_background, stopping, input_route_changed;
     char active_tool[256];
     char activity_label[96];
-    tui_activity activity[TUI_ACTIVITY_KINDS];
+    tui_receipt_batch receipts;
     char network_status[96], network_label[96];
     bool network_permission_denied;
     unsigned active_tools;

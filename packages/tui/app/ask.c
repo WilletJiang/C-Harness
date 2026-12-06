@@ -52,9 +52,13 @@ ah_code tui_ask_picker(tui_app *app, const char *operation, yyjson_val *argument
 }
 
 void tui_ask_maybe_open(tui_app *app) {
-    if (!app->pending_ask || strcmp(app->pending_status, "input") || !app->operation[0] ||
-        !strcmp(app->ask_seen, app->operation) || app->picker.open || app->auth.open ||
-        (app->running && app->pending_background) || app->catalog_loading)
+    if (strcmp(app->pending_status, "input") || !app->operation[0] || app->picker.open ||
+        app->auth.open || app->catalog_loading || !strcmp(app->ask_seen, app->operation) ||
+        !strcmp(app->queued_operation, app->operation))
+        return;
+    size_t draft;
+    tui_view_draft(app->view, &draft);
+    if (draft || app->image_id[0])
         return;
     snprintf(app->ask_seen, sizeof(app->ask_seen), "%s", app->operation);
     ah_error error = {0};

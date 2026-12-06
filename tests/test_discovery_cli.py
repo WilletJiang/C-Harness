@@ -94,8 +94,10 @@ def discovery(ws):
     (stale,) = yield find(**args, snapshot=first["snapshot"], offset=2)
     assert stale["is_error"] and stale["result"]["error"] == "stale_snapshot"
     assert stale["result"]["next_offset"] is None
-    (searched,) = yield find(path=".", query="needle", glob="*.c")
+    (searched,) = yield find(path=".", query="needle", glob="*.c", context_lines=9, max_results=500)
     assert not searched["result"]["scan_truncated"]
+    assert searched["result"]["context_lines_used"] == 5
+    assert searched["result"]["max_results_used"] == 100
     assert [r["path"] for r in searched["result"]["results"]] == ["src/keep.c"]
     (searched,) = yield find(path="src", query="^(needle|other)$", syntax="ere", glob="*.c")
     assert [r["path"] for r in searched["result"]["results"]] == ["src/keep.c"]
@@ -133,6 +135,15 @@ def edit_conflicts(ws):
         assert row["is_error"] and note(row) == expected, row
         if expected == 2:
             (ws / "a.c").write_text("externally changed")
+    (ws / "a.c").write_text("x x")
+    (read,) = yield [("read_file", {"path": "a.c"})]
+    edit["base_snapshot"] = read["result"]["snapshot_ref"]
+    del edit["base_revision"]
+    (row,) = yield [("apply_changes", {"files": [edit]})]
+    clash = row["result"]["conflict"]
+    assert row["is_error"] and row["result"]["applied_files"] == 0
+    assert clash["kind"] == "ambiguous_anchor" and clash["edit"] == 1
+    assert (ws / "a.c").read_text() == "x x"
     for _ in range(2):
         (denied,) = yield [("test", {})]
         assert denied["is_error"] and note(denied) is None

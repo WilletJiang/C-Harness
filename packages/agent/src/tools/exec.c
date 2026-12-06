@@ -146,8 +146,40 @@ static int start_child(ah_local_tools *tools, char **argv, int out[2], int err[2
 typedef struct {
     int fd;
     char *bytes;
-    size_t length;
+    size_t length, line_bytes;
+    unsigned rank;
+    char line[256], diagnostic[256];
 } capture;
+
+static void diagnostic_line(capture *s) {
+    s->line[s->line_bytes] = 0;
+    char *text = s->line + strspn(s->line, " \t\r");
+    unsigned rank = strstr(text, "Assertion") || strstr(text, "assertion") || strstr(text, "error:") ? 3
+                    : strstr(text, "***Failed") || strstr(text, "FAIL") ? 2 : 1;
+    size_t complete;
+    if (*text && rank > s->rank && ah_utf8_prefix(text, strlen(text), &complete) && complete) {
+        memcpy(s->diagnostic, text, complete);
+        s->diagnostic[complete] = 0;
+        s->rank = rank;
+    }
+    s->line_bytes = 0;
+}
+
+static void scan_diagnostics(capture *s, const char *data, size_t length) {
+    while (length && s->rank < 3) {
+        const char *end = memchr(data, '\n', length);
+        size_t span = end ? (size_t)(end - data) : length;
+        size_t room = sizeof(s->line) - 1 - s->line_bytes;
+        size_t keep = span < room ? span : room;
+        memcpy(s->line + s->line_bytes, data, keep);
+        s->line_bytes += keep;
+        if (!end)
+            break;
+        length -= span + 1;
+        data = end + 1;
+        diagnostic_line(s);
+    }
+}
 
 /* A bounded chunk per loop keeps a continuously writing child from starving cancellation. */
 static bool drain(capture *stream, size_t *remaining, bool *truncated) {
@@ -155,6 +187,7 @@ static bool drain(capture *stream, size_t *remaining, bool *truncated) {
     for (unsigned i = 0; i < 8 && stream->fd >= 0; ++i) {
         ssize_t n = read(stream->fd, buffer, sizeof(buffer));
         if (n > 0) {
+            scan_diagnostics(stream, buffer, (size_t)n);
             size_t keep = (size_t)n < *remaining ? (size_t)n : *remaining;
             memcpy(stream->bytes + stream->length, buffer, keep);
             stream->length += keep;
@@ -244,8 +277,10 @@ ah_code ah_local_exec(void *context, const ah_tool_call *call, ah_tool_result *r
         }
         argv[i] = (char *)yyjson_get_str(argument);
     }
-    size_t limit = ah_local_limit(call), capacity = limit > 320 ? (limit - 320) / 6 : 0;
-    capture streams[2] = {{-1, malloc(capacity + 1), 0}, {-1, malloc(capacity + 1), 0}};
+    size_t limit = ah_local_limit(call), reserve = limit >= 4096 ? 1920 : 320;
+    size_t capacity = limit > reserve ? (limit - reserve) / 6 : 0;
+    capture streams[2] = {{.fd = -1, .bytes = malloc(capacity + 1)},
+                          {.fd = -1, .bytes = malloc(capacity + 1)}};
     if (!streams[0].bytes || !streams[1].bytes) {
         free(streams[0].bytes);
         free(streams[1].bytes);
@@ -345,6 +380,15 @@ ah_code ah_local_exec(void *context, const ah_tool_call *call, ah_tool_result *r
                    add_capture(doc, root, "stderr", "stderr_encoding", &streams[1], truncated);
     yyjson_mut_obj_add_bool(doc, root, "truncated", truncated);
     yyjson_mut_obj_add_bool(doc, root, "outcome_unknown", result->outcome_unknown);
+    if (result->is_error && limit >= 4096) {
+        diagnostic_line(&streams[0]);
+        diagnostic_line(&streams[1]);
+        const capture *first = streams[1].rank >= streams[0].rank ? &streams[1] : &streams[0];
+        if (first->rank)
+            yyjson_mut_obj_add_strcpy(doc, root, "diagnostic", first->diagnostic);
+        yyjson_mut_obj_add_str(doc, root, "kind", result->outcome_unknown ? "outcome_unknown"
+                                 : code == AH_OK ? "process_failed" : "process_interrupted");
+    }
     if (code != AH_OK)
         yyjson_mut_obj_add_str(doc, root, "error", ah_code_name(code));
     free(streams[0].bytes);

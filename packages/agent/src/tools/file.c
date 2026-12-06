@@ -7,6 +7,7 @@
 const char ah_write_schema[] =
     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1,"
     "\"maxLength\":4096},\"content\":{\"type\":\"string\",\"maxLength\":1048576},"
+    "\"base_snapshot\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9007199254740991},"
     "\"base_revision\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64},"
     "\"expect_absent\":{\"type\":\"boolean\"}},"
     "\"required\":[\"path\",\"content\"],\"additionalProperties\":false}";
@@ -119,6 +120,8 @@ static yyjson_doc *write_arguments(const ah_tool_call *call, const char *schema,
 static ah_code write_expected(int parent, const char *leaf, yyjson_val *root,
                               const ah_tool_call *call, struct stat *original, bool *observed,
                               ah_error *error) {
+    if (yyjson_obj_get(root, "base_snapshot"))
+        return ah_fail(error, AH_INVALID, "Edit snapshot was not resolved");
     yyjson_val *base = yyjson_obj_get(root, "base_revision");
     bool absent = yyjson_is_true(yyjson_obj_get(root, "expect_absent"));
     if ((base && absent) || (call->require_revision && !base && !absent))

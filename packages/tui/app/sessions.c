@@ -205,7 +205,6 @@ static void reset_conversation_view(tui_app *app) {
     app->ask_seen[0] = 0;
     app->reply_operation[0] = 0;
     if (!app->session[0]) {
-        app->pending_ask = false;
         app->pending_background = false;
         app->root_session[0] = app->agent_name[0] = app->queued_operation[0] = 0;
         app->operation[0] = app->pending_status[0] = 0;
@@ -219,6 +218,7 @@ static void reset_conversation_view(tui_app *app) {
     memset(app->tool_cache, 0, sizeof(app->tool_cache));
     app->notice[0] = 0;
     app->status.notice_error = false;
+    app->queue_feedback_until = 0;
     if (app->image_id[0]) {
         tui_clear_image(app);
         snprintf(app->notice, sizeof(app->notice), "Image removed from previous conversation draft");
